@@ -1,5 +1,72 @@
 # lg-luma
 
+## 3.17.0
+
+### Minor Changes
+
+- ad63d9f: Add web access: pair a phone or computer once in **Settings → System → Phone & computer**, then change Luma from its browser without the remote. The page looks like Luma and covers General, Apps, Inputs, Background (including your own photos), Widgets and System. Web access is off by default, works only on the home network, and paired devices can be removed on the TV at any time.
+
+### Patch Changes
+
+- 2bde95a: Remove the Home takeover compositor boot logo and spinner to avoid alternating LG/Luma startup screens and unwanted QuickStart+ logos. Preserve early startup and the optional input policy. Existing takeover installations should rerun the updated package's home.sh enable and reboot to replace the copied filter.
+- bb1f97a: Default to full redraw on webOS 4 to work around reported UI flashing on older drivers. Add a persistent partial_redraw override for normal app launches, while preserving the LUMA_PARTIAL=0 diagnostic switch.
+
+## 3.16.0
+
+### Minor Changes
+
+- ccfbd69: Support direct typing and editing with connected keyboards in weather location, name and symbol fields. Use native Unicode text commits by default, with a saved keyboard_keycode_text compatibility option for TVs that emit only key-down events. Open inline editing when a Bluetooth or USB keyboard is connected, keep drafts active when the TV keyboard closes, and submit weather searches with Enter. Preserve delayed/composed text without duplication and never interpret TV Back as a printable character.
+
+### Patch Changes
+
+- 4fb871e: Add Bulgarian localization, including Bulgarian dates and 12-hour clock markers and weather location search results in Bulgarian.
+- 767c752: Preserve fractional Magic Remote and mouse wheel movement, respect SDL wheel direction, and let vertical wheel scrolling open and close the app drawer. Recover remote navigation keys when the TV keymap supplies no keycode.
+- 78cb7ae: Keep the webOS 5/6 cold-boot loading screen up until Luma is in front, instead of ending it when the snapshot's LG Home or Live TV appears on the way, so LG's screen no longer flashes between Luma's mark and Luma. `home.sh loading-screen off` turns the loading screen off.
+
+## 3.15.0
+
+### Minor Changes
+
+- a1a4ba0: Add a subtle gradient for uploaded photos: Background → Gradient now cycles On, Subtle and Off. Subtle darkens only the top and bottom of an uploaded photo, as much as that photo needs for white text, and leaves the rest untouched. Bundled backgrounds and the default are unchanged; older uploads get their subtle version in the background when it is first chosen.
+
+### Patch Changes
+
+- 54fb6c8: Keep the Home manifest on webOS 25/26 on lifecycle version 1, so that the Home key brings the running Luma to the front and does not start it again.
+- 0468341: Keep Magic Remote pointer and OK presses from consuming each other, tolerate brief cursor gaps without triggering off-target holds, clear stuck pointer holds with OK and use a longer pointer hold threshold.
+- a835cce: Show a failed update once instead of on every launch. The saved result of a failed attempt stays on the TV until the next update, so Luma kept showing "The update did not work" after the problem was resolved.
+
+## 3.14.0
+
+### Minor Changes
+
+- f6fb1da: Show a loading screen during a webOS 5/6 cold boot instead of a dark screen. The Home integration's compositor key filter draws Luma's mark on black, with a spinner after 2 s, from its first seconds until an app is in front, any key is pressed or 90 s have passed. The mark is rendered from `tv/boot-logo.svg` when packaging.
+- f6fb1da: Allow owners to register Luma as a TV input from Settings → System, verify it is listed, and remove it again. Keep the virtual input out of Luma's own HDMI row. Firmware-specific last-input startup remains experimental.
+
+### Patch Changes
+
+- f6fb1da: Draw resting Liquid Glass faster on webOS 5 Mali TVs: the interior of glass over a single wallpaper is rendered once per wallpaper and then read with one texture lookup, while rims keep the full lens and highlight shading.
+- f6fb1da: Reduce redraw work during app and settings navigation, reuse identical vector vertices, and prepare installed app icons and focus labels while the launcher is idle. Speed up transitions and stacked recent apps by simplifying common paint operations and skipping glass hidden behind opaque cards.
+- f6fb1da: Avoid rolling back a successful Home takeover because of a redundant second launch.
+- f6fb1da: Rename the English TV input setting to "Show as TV input".
+
+## 3.13.5
+
+### Patch Changes
+
+- aa007ba: Reduce the CPU time needed to sort apps and compose the drawer while navigating.
+- c337da1: Start the launcher faster by storing consecutive fallback glyphs with identical advance widths as ranges. Existing font metric files remain readable.
+- af1da29: Shorten the main-thread pause when Luma prepares a new shadow. GLES 3 TVs upload a single coverage channel for each shadow and reuse the existing white color when sampling it.
+- 486d52c: Keep animated draw commands aligned when calculating partial redraw damage, and transfer ownership of the rendered scene to the damage tracker instead of cloning it.
+- 702f77d: Use the verified specialized paint shaders by default on the Mali-TDVX GLES 3.2 driver, while keeping the explicit environment override.
+- 55b5249: Keep the app drawer animation at 60 fps on webOS 5 TVs: the drawer grid now turns fully opaque at 70% of its motion, so the last frames take the opaque drawing path. Settings → App drawer → Smoother animation (on by default) restores the full-length fade when turned off.
+- dadf3fe: Keep the drawer's fade at 60 fps more often on webOS 5 Mali TVs: translucent cards, shapes and app icons now draw their fully covered interior without the per-pixel edge distance, and app icons on a rounded or fading card no longer fall back to the general paint shader.
+
+## 3.13.4
+
+### Patch Changes
+
+- 4d30020: Keep the first favorite focused when returning Home by ignoring the initial restored pointer position and suppressing hover for 750 ms during the foreground handoff, including continued Magic Pointer movement. Remote navigation and pointer clicks remain immediate. Also restore Home when a remote key arrives before window focus.
+
 ## 3.13.3
 
 ### Patch Changes

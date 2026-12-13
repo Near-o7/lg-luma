@@ -5,7 +5,11 @@ use crate::{
     storage, view,
 };
 use serde_json::json;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 #[path = "recents-tests.rs"]
 mod recent_tests;
@@ -28,6 +32,12 @@ mod app_sorting_tests;
 #[path = "app-drawer-tests.rs"]
 mod app_drawer_tests;
 
+#[path = "scroll-input-tests.rs"]
+mod scroll_input_tests;
+
+#[path = "keyboard-input-tests.rs"]
+mod keyboard_input_tests;
+
 #[path = "markets-ui-tests.rs"]
 mod markets_ui_tests;
 #[path = "weather-style-tests.rs"]
@@ -43,6 +53,81 @@ fn ready() -> State {
     let mut state = State::new(Preferences::default());
     state.set_inventory(demo_inventory(), None);
     state
+}
+
+#[test]
+fn magic_remote_hold_threshold_does_not_change_remote_ok_threshold() {
+    use std::time::{Duration, Instant};
+    let mut press = crate::Press {
+        target: Target::App("netflix".into()),
+        start: Instant::now(),
+        held: false,
+        pointer: false,
+        pointer_gap: None,
+    };
+    assert_eq!(press.hold_after(), Duration::from_millis(600));
+    press.pointer = true;
+    assert_eq!(press.hold_after(), Duration::from_millis(1100));
+}
+
+#[test]
+fn pointer_gap_blocks_holds_and_expires_without_more_motion() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let mut press = crate::Press {
+        target: Target::App("netflix".into()),
+        start: now - Duration::from_millis(1200),
+        held: false,
+        pointer: true,
+        pointer_gap: None,
+    };
+    assert!(press.hold_ready(now));
+    assert!(press.pointer_motion(None, now));
+    // Even at the hold threshold, an off-target cursor cannot open move/options.
+    assert!(!press.hold_ready(now));
+    // More empty-space motion must not restart the grace period.
+    assert!(press.pointer_motion(None, now + Duration::from_millis(100)));
+    let expired = now + crate::Press::POINTER_GAP_GRACE;
+    assert!(press.gap_expired(expired));
+    assert!(!press.hold_ready(expired));
+    assert!(!press.pointer_motion(Some(&press.target.clone()), expired));
+}
+
+#[test]
+fn pointer_gap_reentry_preserves_only_brief_same_target_presses() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let mut press = crate::Press {
+        target: Target::App("netflix".into()),
+        start: now - Duration::from_millis(1100),
+        held: false,
+        pointer: true,
+        pointer_gap: None,
+    };
+    assert!(press.pointer_motion(None, now));
+    assert!(press.pointer_motion(Some(&press.target.clone()), now + Duration::from_millis(50)));
+    assert!(press.pointer_gap.is_none());
+    assert!(press.hold_ready(now + Duration::from_millis(50)));
+    assert!(!press.pointer_motion(Some(&Target::SettingsMenu), now));
+}
+
+#[test]
+fn mixed_pointer_and_ok_releases_do_not_consume_each_other() {
+    use std::time::Instant;
+    for pointer in [false, true] {
+        let mut press = Some(crate::Press {
+            target: Target::App("netflix".into()),
+            start: Instant::now(),
+            held: false,
+            pointer,
+            pointer_gap: None,
+        });
+        assert!(crate::Press::release(&mut press, !pointer).is_none());
+        assert!(press.is_some());
+        assert!(crate::Press::release(&mut press, pointer).is_some());
+        assert!(press.is_none());
+        assert!(crate::Press::release(&mut press, pointer).is_none());
+    }
 }
 
 #[test]
@@ -191,6 +276,59 @@ fn home_focus_recovery_selects_the_first_favorite_and_ignores_stationary_pointer
     assert!(crate::pointer_motion_active(&state, 0, 0));
     state.set_inventory(demo_inventory(), None);
     assert_eq!(state.focus, Target::App("youtube.leanback.v4".into()));
+}
+
+#[test]
+fn restored_pointer_position_does_not_steal_home_focus_even_with_a_relative_delta() {
+    let mut state = ready();
+    let mut motion = crate::PointerMotion::default();
+    let favorite = Target::App("netflix".into());
+    for (x, y) in [(1800, 100), (1600, 120), (1700, 90)] {
+        state.pointer_focus(Target::InputsMenu);
+        let now = Instant::now();
+        motion.reset_at(now);
+        let resumed = now + Duration::from_millis(750);
+        state.return_home();
+        assert_eq!(state.focus, favorite);
+        assert!(!motion.accept_at(&state, (x, y), (x, y), resumed));
+        assert!(!motion.accept_at(&state, (x, y), (5, -3), resumed));
+        assert!(!motion.accept_at(&state, (x, y), (0, 0), resumed));
+        assert_eq!(state.focus, favorite);
+        // Real movement after the position baseline still enables pointer use.
+        assert!(motion.accept_at(&state, (x + 1, y), (1, 0), resumed));
+        state.pointer_focus(Target::InputsMenu);
+        assert!(state.pointer);
+        assert!(motion.accept_at(&state, (x + 2, y), (1, 0), resumed));
+    }
+}
+
+#[test]
+fn home_return_suppresses_continuing_pointer_motion_until_the_grace_period_ends() {
+    let mut state = ready();
+    let mut motion = crate::PointerMotion::default();
+    let now = Instant::now();
+    motion.reset_at(now);
+    state.return_home();
+    for millis in [0, 100, 400, 749] {
+        let x = 1600 + millis as i32;
+        assert!(!motion.accept_at(
+            &state,
+            (x, 100),
+            (10, 2),
+            now + Duration::from_millis(millis)
+        ));
+        assert_eq!(state.focus, Target::App("netflix".into()));
+    }
+    let resumed = now + Duration::from_millis(750);
+    // No stale hover is applied on expiry. A fresh position change is required.
+    assert!(!motion.accept_at(&state, (2349, 100), (10, 2), resumed));
+    assert!(motion.accept_at(&state, (2350, 100), (1, 0), resumed));
+    // Explicit clicks bypass hover suppression and can still focus immediately.
+    motion.reset_at(resumed);
+    state.pointer_focus(Target::InputsMenu);
+    assert_eq!(state.focus, Target::InputsMenu);
+    assert!(state.pointer);
+    assert!(!motion.accept_at(&state, (1600, 100), (10, 2), resumed));
 }
 
 #[test]
@@ -433,20 +571,20 @@ fn favorites_stay_inside_their_card_for_drawing_hits_and_wheel() {
     assert_eq!((card.x, card.x + card.w), (60., 1860.));
     // The seventh tile lies beyond the card, so it is neither drawn there nor a target.
     assert!(state.hit_test(&controls(&state), 1880., 880.).is_none());
-    assert!(!state.wheel_scroll(&controls(&state), Some((1880., 880.)), 0, -1));
+    assert!(!state.wheel_scroll(&controls(&state), Some((1880., 880.)), 0., -1.));
     assert_eq!(state.home_scroll, 0.);
     assert_eq!(
         state.hit_test(&controls(&state), 1800., 880.),
         Some(Target::App(favorites[5].clone()))
     );
-    assert!(state.wheel_scroll(&controls(&state), Some((1800., 880.)), 0, -1));
+    assert!(state.wheel_scroll(&controls(&state), Some((1800., 880.)), 0., -1.));
     assert!((state.home_scroll - crate::state::HOME_TILE_PITCH).abs() < 0.01);
     assert_eq!(state.scroll, 0.);
     // After scrolling, the first tile has left the card at the left.
     assert!(state.hit_test(&controls(&state), 40., 880.).is_none());
     let scene = scene(&state);
     assert!(scene.draw.iter().any(|draw| matches!(draw, crate::renderer::Draw::Clip(Some(rect)) if rect.x == card.x && rect.w == card.w)));
-    assert!(state.wheel_scroll(&scene.controls, Some((200., 880.)), 0, 1));
+    assert!(state.wheel_scroll(&scene.controls, Some((200., 880.)), 0., 1.));
     assert_eq!(state.home_scroll, 0.);
     assert_eq!(state.scroll, 0.);
 }
@@ -474,7 +612,7 @@ fn widening_favorites_does_not_widen_apps_or_unclip_offscreen_rows() {
         state.hit_test(&controls, 100., 600.),
         Some(Target::App("sample".into()))
     );
-    assert!(!state.wheel_scroll(&controls, Some((1860., 600.)), 0, -1));
+    assert!(!state.wheel_scroll(&controls, Some((1860., 600.)), 0., -1.));
     assert_eq!(state.home_scroll, 0.);
     let viewport = state.content_viewport();
     let scroll_limit = controls[0].rect.y + controls[0].rect.h - (viewport.y + viewport.h - 24.);
@@ -705,6 +843,7 @@ fn gallery_and_grid_navigation_scroll_to_keep_focus_visible() {
                 id: format!("custom-{index:032x}"),
                 directory: PathBuf::from(format!("/preview/wallpapers/custom-{index:032x}")),
                 has_original: true,
+                has_subtle: false,
             })
             .collect(),
     );
@@ -769,6 +908,7 @@ fn gallery_right_crosses_rows_in_gallery_order() {
                 id: format!("custom-{index:032x}"),
                 directory: PathBuf::from(format!("/preview/wallpapers/custom-{index:032x}")),
                 has_original: true,
+                has_subtle: false,
             })
             .collect(),
     );
@@ -1308,6 +1448,13 @@ fn system_category_owns_refresh_and_quit_and_restores_sidebar_focus() {
         preferences
     );
     state.direction(Direction::Down, &controls(&state));
+    assert_eq!(state.focus, Target::Setting(crate::state::TV_INPUT_ROW));
+    state.direction(Direction::Down, &controls(&state));
+    assert_eq!(
+        state.focus,
+        Target::Setting(crate::state::WEB_ACCESS_SETTING)
+    );
+    state.direction(Direction::Down, &controls(&state));
     assert_eq!(state.focus, Target::Setting(5));
     assert_eq!(state.activate(), vec![Effect::Quit]);
     state.back();
@@ -1368,6 +1515,26 @@ fn text_rendering_preferences_default_to_msaa_and_recover_invalid_values() {
         let preferences: Preferences = serde_json::from_value(value).unwrap();
         assert_eq!(preferences.text_rendering, TextRendering::Msaa);
         assert!(!preferences.show_greeting);
+    }
+}
+
+#[test]
+fn partial_redraw_preferences_default_to_auto_and_preserve_explicit_choices() {
+    let legacy: Preferences = serde_json::from_value(json!({"greeting_name": "Ana"})).unwrap();
+    assert_eq!(legacy.partial_redraw, None);
+    for choice in [None, Some(false), Some(true)] {
+        let preferences: Preferences = serde_json::from_value(json!({
+            "partial_redraw": choice,
+            "greeting_name": "Ana",
+        }))
+        .unwrap();
+        let mut state = State::new(preferences);
+        state.preferences.sanitize();
+        let saved = serde_json::to_value(&state.preferences).unwrap();
+        assert_eq!(saved["partial_redraw"], json!(choice));
+        let restored: Preferences = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.partial_redraw, choice);
+        assert_eq!(restored.greeting_name, "Ana");
     }
 }
 
@@ -2058,8 +2225,8 @@ fn language_picker_round_trip_and_scroll_boundary_after_hungarian() {
     state.open(2);
     state.focus = Target::Setting(4);
     state.activate();
-    assert_eq!(state.focus, Target::Choice(14));
-    for _ in 0..13 {
+    assert_eq!(state.focus, Target::Choice(15));
+    for _ in 0..14 {
         state.direction(Direction::Up, &controls(&state));
     }
     assert_eq!(state.focus, Target::Choice(Language::De.index()));
@@ -3068,6 +3235,7 @@ fn settings_lists_keep_bottom_padding_for_remote_and_wheel_scrolling() {
                         id: format!("custom-{index:032x}"),
                         directory: std::path::PathBuf::from(".build/padding-fixture"),
                         has_original: true,
+                        has_subtle: false,
                     })
                     .collect(),
             );
@@ -3093,7 +3261,7 @@ fn settings_lists_keep_bottom_padding_for_remote_and_wheel_scrolling() {
             .unwrap()
             .rect;
         assert!(rect.y + rect.h <= bottom + 0.01);
-        state.wheel_scroll(&controls(&state), Some((1000., 600.)), 0, -1000);
+        state.wheel_scroll(&controls(&state), Some((1000., 600.)), 0., -1000.);
         let rect = controls(&state)
             .into_iter()
             .find(|c| c.target == last)
@@ -3945,6 +4113,53 @@ fn update_card_shows_progress_restores_retry_and_ignores_presses_while_busy() {
 }
 
 #[test]
+fn lumas_virtual_input_is_hidden_from_its_own_input_row() {
+    let inputs = normalize_inputs(&json!([
+        {"appId":"com.ecklf.luma", "id":"LUMA", "label":"Luma"},
+        {"appId":"com.webos.app.hdmi1", "id":"HDMI_1", "port":1}
+    ]))
+    .unwrap();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].id, "com.webos.app.hdmi1");
+}
+
+#[test]
+fn tv_input_row_reads_once_toggles_and_rereads_after_a_failed_change() {
+    use crate::state::{TV_INPUT_ROW, TvInput};
+    let mut state = ready();
+    assert_eq!(state.tv_input_due(), None);
+    state.open(2);
+    state.section = crate::state::SYSTEM_SECTION;
+    assert_eq!(state.tv_input_due(), Some(Effect::TvInput(None)));
+    assert_eq!(state.tv_input_due(), None);
+    assert!(
+        controls(&state)
+            .iter()
+            .any(|c| c.target == Target::Setting(TV_INPUT_ROW))
+    );
+    state.focus = Target::Setting(TV_INPUT_ROW);
+    assert_eq!(state.activate(), vec![]);
+    assert!(state.tv_input_response(None, Ok(false)).is_empty());
+    assert_eq!(state.activate(), vec![Effect::TvInput(Some(true))]);
+    assert_eq!(state.tv_input, TvInput::Busy);
+    assert!(state.tv_input_response(Some(true), Ok(true)).is_empty());
+    assert_eq!(state.tv_input, TvInput::Known(true));
+    assert_eq!(state.activate(), vec![Effect::TvInput(Some(false))]);
+    assert_eq!(
+        state.tv_input_response(Some(false), Err("denied".into())),
+        vec![Effect::TvInput(None)]
+    );
+    assert!(state.notice.is_some());
+    assert!(
+        state
+            .tv_input_response(None, Err("no root".into()))
+            .is_empty()
+    );
+    assert_eq!(state.tv_input, TvInput::Unavailable);
+    assert_eq!(state.activate(), vec![Effect::TvInput(Some(true))]);
+}
+
+#[test]
 fn hovering_corner_controls_keeps_their_geometry_and_does_not_change_pages() {
     use crate::renderer::Draw;
     let mut state = ready();
@@ -3973,6 +4188,343 @@ fn hovering_corner_controls_keeps_their_geometry_and_does_not_change_pages() {
     assert_eq!(state.page, Page::Home);
     state.hover = None;
     assert_eq!(tab(&state), idle);
+}
+
+#[test]
+fn web_access_settings_pair_list_and_remove_devices() {
+    let mut state = ready();
+    state.open(2);
+    state.section = crate::state::SYSTEM_SECTION;
+    state.focus = Target::Setting(crate::state::WEB_ACCESS_SETTING);
+    assert!(state.activate().is_empty());
+    assert_eq!(state.subpage, Some(crate::state::Subpage::WebAccess));
+    assert_eq!(state.focus, Target::WebAccessToggle);
+    assert!(!state.preferences.web_access, "web access is opt-in");
+    assert_eq!(state.activate(), vec![Effect::Save]);
+    assert!(state.preferences.web_access);
+    assert_eq!(state.activate(), vec![Effect::Save]);
+    assert!(!state.preferences.web_access);
+
+    // Asking to pair turns web access on and opens the dialog.
+    state.direction(Direction::Down, &controls(&state));
+    assert_eq!(state.focus, Target::WebAccessPair);
+    assert_eq!(state.activate(), vec![Effect::Save]);
+    assert!(state.preferences.web_access);
+    assert!(matches!(state.overlay, Some(Overlay::WebAccessPair)));
+    assert_eq!(state.focus, Target::CloseDialog);
+    state.back();
+    assert!(state.overlay.is_none());
+    assert_eq!(state.focus, Target::WebAccessPair);
+
+    let device: crate::web_access::Device = serde_json::from_value(serde_json::json!({
+        "id": "abc", "name": "iPhone · Safari", "hash": "00", "paired": 0
+    }))
+    .unwrap();
+    state.web_devices = vec![device];
+    state.direction(Direction::Down, &controls(&state));
+    assert_eq!(state.focus, Target::WebAccessDevice("abc".into()));
+    assert!(state.activate().is_empty());
+    assert_eq!(state.forget_web_devices, vec![Some("abc".to_owned())]);
+    assert_eq!(state.web_devices.len(), 1, "wait for durable revocation");
+    state.direction(Direction::Down, &controls(&state));
+    assert_eq!(state.focus, Target::WebAccessRevokeAll);
+    state.activate();
+    assert_eq!(state.forget_web_devices.last(), Some(&None));
+    state.update_web_devices(vec![]);
+    assert_eq!(state.focus, Target::WebAccessPair);
+
+    state.direction(Direction::Left, &controls(&state));
+    assert_eq!(state.subpage, None);
+    assert_eq!(
+        state.focus,
+        Target::Setting(crate::state::WEB_ACCESS_SETTING)
+    );
+}
+
+#[test]
+fn web_settings_apply_like_the_same_choices_on_the_tv() {
+    let mut state = ready();
+    let mut settings = crate::web_settings::Settings::of(&state.preferences);
+    assert!(state.apply_web_settings(settings.clone()).is_empty());
+    settings.hour_24 = true;
+    settings.language = crate::i18n::Language::De;
+    settings.wallpaper_cycle = !state.preferences.wallpaper_cycle;
+    assert_eq!(
+        state.apply_web_settings(settings.clone()),
+        vec![Effect::Save]
+    );
+    assert!(state.preferences.hour_24);
+    assert_eq!(state.preferences.language, crate::i18n::Language::De);
+    // Turning rotation on starts its timer, as the TV toggle does.
+    assert!(state.preferences.wallpaper_changed > 0);
+    assert_eq!(
+        crate::web_settings::Settings::of(&state.preferences),
+        settings
+    );
+}
+
+#[test]
+fn web_settings_cover_the_drawer_recents_greeting_and_weather_display() {
+    use crate::model::{AppDrawerStyle, RecentAppsBehavior, WeatherIconStyle};
+    let mut state = ready();
+    let mut settings = crate::web_settings::Settings::of(&state.preferences);
+    settings.app_drawer_style = AppDrawerStyle::Minimal;
+    settings.show_drawer_app_names = !settings.show_drawer_app_names;
+    settings.recent_apps_behavior = RecentAppsBehavior::ShortPress;
+    settings.weather_show_location = !settings.weather_show_location;
+    settings.weather_show_icon = !settings.weather_show_icon;
+    settings.weather_icons = WeatherIconStyle::Lucide;
+    // The same cleaning as the TV keyboard; an unknown icon style falls back to the default.
+    settings.greeting_name = "  Max\n ".into();
+    let settings = settings.cleaned();
+    assert_eq!(settings.greeting_name, "Max");
+    assert_eq!(
+        state.apply_web_settings(settings.clone()),
+        vec![Effect::Save]
+    );
+    let preferences = &state.preferences;
+    assert_eq!(preferences.app_drawer_style, AppDrawerStyle::Minimal);
+    assert_eq!(
+        preferences.recent_apps_behavior,
+        RecentAppsBehavior::ShortPress
+    );
+    assert_eq!(preferences.weather_icons, WeatherIconStyle::Lucide);
+    assert_eq!(preferences.greeting_name, "Max");
+    assert_eq!(
+        crate::web_settings::Settings::of(&state.preferences),
+        settings
+    );
+    let mut hidden = crate::web_settings::Settings::of(&state.preferences);
+    hidden.weather_icons = WeatherIconStyle::None;
+    assert_eq!(hidden.cleaned().weather_icons, WeatherIconStyle::default());
+}
+
+#[test]
+fn web_settings_follow_the_tv_gradient_cycle_and_drawer_fade() {
+    let mut state = ready();
+    let mut settings = crate::web_settings::Settings::of(&state.preferences);
+    assert!(settings.wallpaper_gradient && !settings.subtle_photo_gradient);
+    settings.smooth_drawer_fade = !settings.smooth_drawer_fade;
+    settings.subtle_photo_gradient = true;
+    // Subtle needs every upload's subtle variant, as when the TV's row reaches it.
+    assert_eq!(
+        state.apply_web_settings(settings.clone()),
+        vec![Effect::Save, Effect::PrepareSubtleWallpapers]
+    );
+    assert!(state.preferences.subtle_photo_gradient);
+    assert_eq!(
+        crate::web_settings::Settings::of(&state.preferences),
+        settings
+    );
+    settings.wallpaper_gradient = false;
+    assert_eq!(state.apply_web_settings(settings), vec![Effect::Save]);
+    assert!(!state.preferences.wallpaper_gradient);
+}
+
+#[test]
+fn web_tv_input_reads_and_toggles_like_the_system_row() {
+    use crate::state::TvInput;
+    let mut state = ready();
+    assert_eq!(state.tv_input, TvInput::Unknown);
+    assert_eq!(
+        state.web_action("tv_input_status"),
+        vec![Effect::TvInput(None)]
+    );
+    assert_eq!(state.tv_input, TvInput::Busy);
+    // A running read or change is not started twice.
+    assert!(state.web_action("tv_input_status").is_empty());
+    assert!(state.web_action("tv_input").is_empty());
+    state.tv_input_response(None, Ok(false));
+    assert!(state.web_action("tv_input_status").is_empty());
+    assert_eq!(
+        state.web_action("tv_input"),
+        vec![Effect::TvInput(Some(true))]
+    );
+    state.tv_input_response(Some(true), Ok(true));
+    assert_eq!(
+        crate::web_settings::TvInputStatus::of(state.tv_input),
+        crate::web_settings::TvInputStatus::On
+    );
+    assert_eq!(
+        state.web_action("tv_input"),
+        vec![Effect::TvInput(Some(false))]
+    );
+}
+
+#[test]
+fn web_weather_size_and_style_move_the_widget_like_the_tv() {
+    use crate::model::HomeWidget;
+    let mut state = ready();
+    let mut settings = crate::web_settings::Settings::of(&state.preferences);
+    assert!(!settings.weather_small);
+    settings.weather_small = true;
+    assert_eq!(
+        state.apply_web_settings(settings.clone()),
+        vec![Effect::Save]
+    );
+    assert!(state.preferences.weather_small);
+    // Growing back goes through the TV's relocation: the 2 × 2 widget always fits somewhere.
+    settings.weather_small = false;
+    state.apply_web_settings(settings);
+    assert!(!state.preferences.weather_small);
+    let position = state.preferences.widget_position(HomeWidget::Weather);
+    assert!(
+        state
+            .preferences
+            .can_place_widget(HomeWidget::Weather, position)
+    );
+}
+
+#[test]
+fn web_widgets_list_add_and_configure_further_widgets_like_the_tv() {
+    use crate::model::{HomeWidget, WeatherStyle};
+    use crate::web_settings::{WebWidget, WidgetChange};
+    let mut state = ready();
+    let listed = WebWidget::all(&state.preferences);
+    // The four widgets, plus the next weather, crypto and stocks widget not yet created.
+    let next = HomeWidget::ExtraWeather(0);
+    let entry = listed.iter().find(|entry| entry.widget == next).unwrap();
+    assert!(!entry.present && entry.weather.is_none() && entry.number == 2);
+    // Only that next one can be added, not an arbitrary index.
+    let far = WidgetChange::Add {
+        widget: HomeWidget::ExtraWeather(5),
+        column: 0,
+        row: 2,
+    };
+    assert!(state.apply_web_widget(far).is_empty());
+    assert!(state.preferences.extra_weather.is_empty());
+    let free = (0..crate::model::HOME_GRID_CELLS)
+        .filter_map(crate::model::WidgetPosition::from_cell)
+        .find(|position| {
+            let mut preferences = state.preferences.clone();
+            preferences.prepare_widget(next);
+            preferences.can_place_widget(next, *position)
+        })
+        .unwrap();
+    let add = WidgetChange::Add {
+        widget: next,
+        column: free.column,
+        row: free.row,
+    };
+    assert_eq!(state.apply_web_widget(add), vec![Effect::Save]);
+    assert!(state.preferences.has_widget(next));
+    // Its own settings, through the TV's size and style rules.
+    let config = WidgetChange::Weather {
+        widget: next,
+        unit: crate::weather::Unit::Fahrenheit,
+        style: WeatherStyle::ALL[0],
+        small: true,
+        show_location: false,
+        show_icon: true,
+        icons: crate::model::WeatherIconStyle::Kickstand,
+    };
+    assert_eq!(state.apply_web_widget(config), vec![Effect::Save]);
+    let saved = state.preferences.weather_settings(next);
+    assert!(saved.small && !saved.show_location);
+    assert_eq!(saved.unit, crate::weather::Unit::Fahrenheit);
+    let entry = WebWidget::all(&state.preferences)
+        .into_iter()
+        .find(|entry| entry.widget == next)
+        .unwrap();
+    assert_eq!(
+        (entry.width, entry.height),
+        (1, 1),
+        "the grid shows the real size"
+    );
+    // A place for that widget leaves the first weather widget's place alone.
+    let first = state.preferences.weather_location.clone();
+    let place = crate::weather::Location {
+        name: "Berlin".into(),
+        region: String::new(),
+        country: "Germany".into(),
+        latitude: 52.5,
+        longitude: 13.4,
+    };
+    assert_eq!(
+        state.apply_web_weather_location(next, Some(place.clone())),
+        vec![Effect::Save]
+    );
+    assert_eq!(
+        state.preferences.weather_settings(next).location,
+        Some(place)
+    );
+    assert_eq!(state.preferences.weather_location, first);
+}
+
+#[test]
+fn web_market_widgets_take_checked_symbols_and_known_currencies() {
+    use crate::model::HomeWidget;
+    use crate::web_settings::WidgetChange;
+    let mut state = ready();
+    let market = |symbol: &str, currency: &str| WidgetChange::Market {
+        widget: HomeWidget::Stocks,
+        symbol: symbol.into(),
+        currency: currency.into(),
+    };
+    assert_eq!(
+        state.apply_web_widget(market(" aapl ", "EUR")),
+        vec![Effect::Save]
+    );
+    assert_eq!(state.preferences.stocks.symbol, "AAPL");
+    assert_eq!(state.preferences.stocks.currency, "EUR");
+    assert!(
+        state
+            .apply_web_widget(market("not a symbol!", "EUR"))
+            .is_empty()
+    );
+    assert!(state.apply_web_widget(market("MSFT", "XYZ")).is_empty());
+    assert_eq!(state.preferences.stocks.symbol, "AAPL");
+}
+
+#[test]
+fn web_widget_layout_follows_the_tv_placement_rules() {
+    use crate::model::HomeWidget;
+    use crate::web_settings::WidgetChange;
+    let mut state = ready();
+    // Weather is a 2×1 line below the greeting by default; the 4×1 greeting cannot move onto it.
+    let blocked = WidgetChange::Move {
+        widget: HomeWidget::Greeting,
+        column: 0,
+        row: 1,
+    };
+    assert!(state.apply_web_widget(blocked).is_empty());
+    let moved = WidgetChange::Move {
+        widget: HomeWidget::Greeting,
+        column: 0,
+        row: 3,
+    };
+    assert_eq!(state.apply_web_widget(moved), vec![Effect::Save]);
+    assert_eq!(state.preferences.greeting_position.row, 3);
+    // Off the grid, then back where it fits; removing keeps configuration.
+    let remove = WidgetChange::Remove {
+        widget: HomeWidget::Weather,
+    };
+    assert_eq!(state.apply_web_widget(remove), vec![Effect::Save]);
+    assert!(!state.preferences.has_widget(HomeWidget::Weather));
+    let outside = WidgetChange::Add {
+        widget: HomeWidget::Weather,
+        column: 5,
+        row: 0,
+    };
+    assert!(
+        state.apply_web_widget(outside).is_empty(),
+        "a 2-wide widget cannot start in column 6"
+    );
+    let add = WidgetChange::Add {
+        widget: HomeWidget::Weather,
+        column: 0,
+        row: 0,
+    };
+    assert_eq!(state.apply_web_widget(add), vec![Effect::Save]);
+    assert!(state.preferences.has_widget(HomeWidget::Weather));
+    assert_eq!(
+        state.apply_web_widget(WidgetChange::Reset),
+        vec![Effect::Save]
+    );
+    assert_eq!(
+        state.preferences.greeting_position,
+        HomeWidget::Greeting.default_position()
+    );
 }
 
 #[test]
