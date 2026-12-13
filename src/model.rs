@@ -424,7 +424,7 @@ impl HomeWidget {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct WeatherWidgetSettings {
     pub enabled: bool,
@@ -516,6 +516,11 @@ pub struct Preferences {
     pub app_sorting: AppSorting,
     pub app_drawer_style: AppDrawerStyle,
     pub show_drawer_app_names: bool,
+    /// The drawer grid turns opaque at 70% of its motion, which keeps the animation at 60 fps
+    /// on webOS 5 TVs; off, it fades in over the whole motion.
+    pub smooth_drawer_fade: bool,
+    /// Opt-in TV compatibility mode for physical keyboards that never send native text commits.
+    pub keyboard_keycode_text: bool,
     pub app_launch_counts: BTreeMap<String, u64>,
     pub greeting_position: WidgetPosition,
     pub weather_position: WidgetPosition,
@@ -556,11 +561,17 @@ pub struct Preferences {
     /// Applied at launch because MSAA is selected when SDL creates the GL window.
     #[serde(deserialize_with = "crate::text_rendering::deserialize")]
     pub text_rendering: crate::text_rendering::TextRendering,
+    /// Applied at launch. None selects the platform default, false forces full redraw.
+    pub partial_redraw: Option<bool>,
     #[serde(deserialize_with = "crate::wallpaper_cycle::deserialize")]
     pub wallpaper_cycle: bool,
     pub wallpaper_gradient: bool,
+    /// With the gradient on: uploaded photos get the subtle, photo-aware one instead.
+    pub subtle_photo_gradient: bool,
     /// Unix seconds of the last automatic or chosen wallpaper change, for the timed modes.
     pub wallpaper_changed: u64,
+    /// Settings › System › Phone & computer: paired devices may change settings.
+    pub web_access: bool,
 }
 
 impl Default for Preferences {
@@ -583,6 +594,8 @@ impl Default for Preferences {
             app_sorting: AppSorting::default(),
             app_drawer_style: AppDrawerStyle::default(),
             show_drawer_app_names: false,
+            smooth_drawer_fade: true,
+            keyboard_keycode_text: false,
             app_launch_counts: BTreeMap::new(),
             greeting_position: HomeWidget::Greeting.default_position(),
             weather_position: HomeWidget::Weather.default_position(),
@@ -612,9 +625,12 @@ impl Default for Preferences {
             temperature_unit: Unit::Celsius,
             language: Language::En,
             text_rendering: crate::text_rendering::TextRendering::default(),
+            partial_redraw: None,
             wallpaper_cycle: false,
             wallpaper_gradient: true,
+            subtle_photo_gradient: false,
             wallpaper_changed: 0,
+            web_access: false,
         }
     }
 }
@@ -757,15 +773,12 @@ impl Preferences {
         true
     }
 
-    pub fn compare_apps(&self, a: &App, b: &App) -> std::cmp::Ordering {
-        let usage = |app: &App| self.app_launch_counts.get(&app.id).copied().unwrap_or(0);
+    pub fn app_sort_key<'a>(&self, app: &'a App) -> (std::cmp::Reverse<u64>, String, &'a str) {
         let count = match self.app_sorting {
-            AppSorting::Alphabetical => std::cmp::Ordering::Equal,
-            AppSorting::Usage => usage(b).cmp(&usage(a)),
+            AppSorting::Alphabetical => 0,
+            AppSorting::Usage => self.app_launch_counts.get(&app.id).copied().unwrap_or(0),
         };
-        count
-            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-            .then_with(|| a.id.cmp(&b.id))
+        (std::cmp::Reverse(count), app.title.to_lowercase(), &app.id)
     }
 
     pub fn weather_visible(&self) -> bool {

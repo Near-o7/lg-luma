@@ -9,8 +9,8 @@ use crate::{
     state::{
         APPS_COLUMNS, APPS_SECTION, Control, DRAWER_NAME_HEIGHT, DRAWER_NAME_TOP,
         HOME_DOCK_PADDING, HOME_GRID_PITCH_Y, HOME_GRID_TOP, HOME_TILE_HEIGHT, INPUTS_SECTION,
-        KEYS, Overlay, Page, Rect, SYSTEM_SECTION, State, Subpage, Target, TextField,
-        WIDGETS_SECTION,
+        KEYS, Overlay, Page, Rect, SYSTEM_SECTION, State, Subpage, TV_INPUT_ROW, Target, TextField,
+        TvInput, WIDGETS_SECTION,
     },
     weather::{self, Unit},
 };
@@ -41,7 +41,7 @@ mod recents_view;
 pub struct Assets {
     pub root: PathBuf,
     pub version: String,
-    pub metrics: BTreeMap<String, BTreeMap<char, f32>>,
+    pub metrics: BTreeMap<String, crate::font_metrics::Advances>,
     pub artwork: crate::app_artwork::Service,
 }
 impl Assets {
@@ -67,10 +67,12 @@ impl Assets {
 
     fn background(&self, state: &State, id: &str) -> String {
         if let Some(item) = state.wallpapers.iter().find(|item| item.id == id) {
-            return if state.preferences.wallpaper_gradient {
-                item.image()
-            } else {
+            return if !state.preferences.wallpaper_gradient {
                 item.unshaded_image()
+            } else if state.preferences.subtle_photo_gradient {
+                item.subtle_image()
+            } else {
+                item.image()
             };
         }
         let id = if BACKGROUNDS.iter().any(|(known, _)| *known == id) {
@@ -301,7 +303,7 @@ impl Scene {
                 }
                 Draw::Image(path, rect, radius, contain) => {
                     *draw = Draw::TintedImage(
-                        path.clone(),
+                        std::mem::take(path),
                         *rect,
                         *radius,
                         *contain,
@@ -329,6 +331,7 @@ fn wallpaper_upload(out: &mut Scene, state: &State, assets: &Assets) {
         state,
         assets,
         state.wallpaper_upload.as_ref(),
+        None,
         Companion {
             title: "uploadWallpaper",
             keep_open: "wallpaperUploadKeepOpen",
@@ -339,12 +342,45 @@ fn wallpaper_upload(out: &mut Scene, state: &State, assets: &Assets) {
     );
 }
 
+fn web_access_pair(out: &mut Scene, state: &State, assets: &Assets) {
+    let session = state.web_access_pairing.as_ref().map(|result| {
+        result
+            .as_ref()
+            .map(|pairing| pairing.session.clone())
+            .map_err(Clone::clone)
+    });
+    let pin = match &state.web_access_pairing {
+        Some(Ok(pairing)) => Some(format!("{} {}", &pairing.pin[..3], &pairing.pin[3..])),
+        _ => None,
+    };
+    companion(
+        out,
+        state,
+        assets,
+        session.as_ref(),
+        pin.as_deref(),
+        Companion {
+            title: "webAccessPairTitle",
+            keep_open: "webAccessPin",
+            private: "webAccessPrivate",
+            error: if matches!(&state.web_access_pairing, Some(Err(error)) if error == crate::web_access::LOCKED)
+            {
+                "webAccessLocked"
+            } else {
+                "webAccessError"
+            },
+            starting: "webAccessStarting",
+        },
+    );
+}
+
 fn tile_editor(out: &mut Scene, state: &State, assets: &Assets) {
     companion(
         out,
         state,
         assets,
         state.tile_editor.as_ref(),
+        None,
         Companion {
             title: "editTilesElsewhere",
             keep_open: "tileEditorKeepOpen",
@@ -361,6 +397,7 @@ fn companion(
     state: &State,
     assets: &Assets,
     session: Option<&Result<crate::companion::Session, String>>,
+    pin: Option<&str>,
     strings: Companion,
 ) {
     let language = state.preferences.language;
@@ -451,7 +488,9 @@ fn companion(
                 c(0xffffff, 0.65),
                 true,
             );
-            let display_url = session.url.trim_end_matches('/');
+            // A fragment (the pairing PIN) is for the QR code only.
+            let display_url = session.url.split('#').next().unwrap_or_default();
+            let display_url = display_url.trim_end_matches('/');
             out.text(
                 display_url,
                 Rect::new(568., 716., 784., 36.),
@@ -459,13 +498,24 @@ fn companion(
                 WHITE,
                 true,
             );
-            out.text(
-                language.t(strings.keep_open),
-                Rect::new(604., 766., 712., 52.),
-                text(16., 400, 0.).leading(1.4),
-                c(0xffffff, 0.75),
-                true,
-            );
+            if let Some(pin) = pin {
+                let line = language.format(strings.keep_open, &[("pin", pin)]);
+                out.text(
+                    &line,
+                    Rect::new(604., 762., 712., 48.),
+                    text(34., 650, 0.08),
+                    WHITE,
+                    true,
+                );
+            } else {
+                out.text(
+                    language.t(strings.keep_open),
+                    Rect::new(604., 766., 712., 52.),
+                    text(16., 400, 0.).leading(1.4),
+                    c(0xffffff, 0.75),
+                    true,
+                );
+            }
             out.text(
                 language.t(strings.private),
                 Rect::new(604., 820., 712., 22.),
@@ -564,7 +614,7 @@ pub fn scene(state: &State, assets: &Assets, now: OffsetDateTime) -> Scene {
     match state.page {
         Page::Home => home(&mut out, state, assets, now),
         Page::Apps => library(&mut out, state, assets, now),
-        Page::Settings => settings(&mut out, state, assets),
+        Page::Settings => settings(&mut out, state, assets, now),
     }
     if let Some(error) = &state.error
         && !state.inventory.apps.is_empty()
@@ -618,7 +668,8 @@ pub fn scene(state: &State, assets: &Assets, now: OffsetDateTime) -> Scene {
         | Overlay::WidgetCatalog { .. }
         | Overlay::Keyboard
         | Overlay::WallpaperUpload
-        | Overlay::TileEditor),
+        | Overlay::TileEditor
+        | Overlay::WebAccessPair),
     ) = &state.overlay
     {
         let anchor = match overlay {
@@ -659,7 +710,9 @@ pub fn scene(state: &State, assets: &Assets, now: OffsetDateTime) -> Scene {
             Overlay::Keyboard => keyboard(&mut out, state, assets),
             Overlay::WallpaperUpload => wallpaper_upload(&mut out, state, assets),
             Overlay::TileEditor => tile_editor(&mut out, state, assets),
+            Overlay::WebAccessPair => web_access_pair(&mut out, state, assets),
             Overlay::SystemKeyboard
+            | Overlay::HardwareKeyboard
             | Overlay::Recents { .. }
             | Overlay::Inputs
             | Overlay::Settings => {}
@@ -924,6 +977,35 @@ fn corner_menu(out: &mut Scene, state: &State, assets: &Assets) {
     out.draw.push(Draw::Clip(None));
 }
 
+fn drawer_label(assets: &Assets, app: &App, rect: Rect) -> Draw {
+    let (label, style) = assets.fit_line(&app.title, text(22., 550, -0.02), rect.w, 22.);
+    Draw::Text(
+        label,
+        Rect::new(
+            rect.x,
+            rect.y + rect.h + DRAWER_NAME_TOP,
+            rect.w,
+            DRAWER_NAME_HEIGHT,
+        ),
+        style,
+        WHITE,
+        true,
+    )
+}
+
+/// Names are only visible on focus. Prepare the first four rows without changing focus.
+pub fn initial_drawer_labels(state: &State, assets: &Assets) -> Vec<Draw> {
+    if !state.preferences.show_drawer_app_names {
+        return Vec::new();
+    }
+    state
+        .drawer_apps()
+        .into_iter()
+        .take(4 * APPS_COLUMNS)
+        .map(|app| drawer_label(assets, app, Rect::new(0., 0., 270., FACE_HEIGHT)))
+        .collect()
+}
+
 /// The app options menu's labels and icons, for idle preparation. Text runs are cached by
 /// layout size, not position, so these serve the menu beside any card.
 pub fn options_menu_draws(state: &State, assets: &Assets) -> Vec<Draw> {
@@ -1044,19 +1126,7 @@ fn tile(
     if focused {
         out.ring(rect, 19.2);
         if dock.is_none() && state.page == Page::Apps && state.preferences.show_drawer_app_names {
-            let (label, style) = assets.fit_line(&app.title, text(22., 550, -0.02), rect.w, 22.);
-            out.text(
-                label,
-                Rect::new(
-                    rect.x,
-                    rect.y + rect.h + DRAWER_NAME_TOP,
-                    rect.w,
-                    DRAWER_NAME_HEIGHT,
-                ),
-                style,
-                WHITE,
-                true,
-            );
+            out.draw.push(drawer_label(assets, app, rect));
         }
     }
     if state.pressed.as_ref() == Some(&target) {
@@ -1082,37 +1152,39 @@ fn batch_cards(draw: &mut Vec<Draw>, cards: &[(usize, usize, bool)]) {
     if cards.windows(2).any(|pair| pair[0].1 != pair[1].0) {
         return;
     }
-    let items: Vec<Draw> = draw.drain(begin..end).collect();
+    let mut items = draw.drain(begin..end);
     let mut shadows = Vec::new();
     let mut body = Vec::new();
     let mut borders = Vec::new();
     let mut overlays = Vec::new();
     for &(start, stop, focused) in cards {
         let mut border_taken = focused;
-        for (offset, command) in items[start - begin..stop - begin].iter().enumerate() {
-            match command {
-                Draw::Shadow(..) if !focused && offset == 0 => shadows.push(command.clone()),
+        for (offset, command) in items.by_ref().take(stop - start).enumerate() {
+            match &command {
+                Draw::Shadow(..) if !focused && offset == 0 => shadows.push(command),
                 Draw::Shape(_, _, width, _) if !border_taken && *width == 1. => {
                     border_taken = true;
-                    borders.push(command.clone());
+                    borders.push(command);
                 }
                 Draw::Image(path, ..) | Draw::TintedImage(path, ..)
                     if !focused && path.ends_with(".lvec") =>
                 {
-                    overlays.push(command.clone());
+                    overlays.push(command);
                 }
-                Draw::Text(..) if !focused => overlays.push(command.clone()),
-                _ => body.push(command.clone()),
+                Draw::Text(..) if !focused => overlays.push(command),
+                _ => body.push(command),
             }
         }
     }
-    let ordered: Vec<Draw> = shadows
-        .into_iter()
-        .chain(body)
-        .chain(borders)
-        .chain(overlays)
-        .collect();
-    draw.splice(begin..begin, ordered);
+    drop(items);
+    draw.splice(
+        begin..begin,
+        shadows
+            .into_iter()
+            .chain(body)
+            .chain(borders)
+            .chain(overlays),
+    );
 }
 
 fn favorite_badge(out: &mut Scene, assets: &Assets, card: Rect, color: Color) {
@@ -1122,6 +1194,40 @@ fn favorite_badge(out: &mut Scene, assets: &Assets, card: Rect, color: Color) {
 
 /// Shared card artwork for Home, Apps and Recents. Curated vectors always take
 /// precedence over installed artwork, with the same relative logo proportions.
+/// App tiles per companion page sheet, laid out on the authored 1920×1080 surface.
+pub const SHEET_COLUMNS: usize = 5;
+pub const SHEET_TILES: usize = 25;
+pub const SHEET_TILE: (f32, f32) = (360., 202.5);
+const SHEET_ORIGIN: (f32, f32) = (24., 24.);
+const SHEET_PITCH: (f32, f32) = (376., 210.);
+
+pub fn sheet_rect(index: usize) -> Rect {
+    let (column, row) = (index % SHEET_COLUMNS, index / SHEET_COLUMNS);
+    Rect::new(
+        SHEET_ORIGIN.0 + column as f32 * SHEET_PITCH.0,
+        SHEET_ORIGIN.1 + row as f32 * SHEET_PITCH.1,
+        SHEET_TILE.0,
+        SHEET_TILE.1,
+    )
+}
+
+/// App faces exactly as the TV draws them, in one picture the companion page cuts tiles from.
+pub fn app_sheet(state: &State, assets: &Assets, apps: &[&App]) -> Scene {
+    let mut out = Scene::new();
+    out.shape(Rect::new(0., 0., 1920., 1080.), 0., c(0x1c1f22, 1.));
+    for (index, app) in apps.iter().take(SHEET_TILES).enumerate() {
+        app_face(
+            &mut out,
+            assets,
+            app,
+            sheet_rect(index),
+            state.preferences.language,
+            19.2,
+        );
+    }
+    out
+}
+
 fn app_face(
     out: &mut Scene,
     assets: &Assets,
@@ -1301,7 +1407,7 @@ fn home(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime) {
         let start = out.draw.len();
         library_grid(out, state, assets);
         if !peek {
-            out.fade(start, state.drawer_progress(), 1.);
+            out.fade(start, state.drawer_content_alpha(), 1.);
         }
         // The Home peek is decorative, including while the drawer settles closed.
         out.controls.truncate(controls);
@@ -2168,7 +2274,7 @@ fn library(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime)
     let start = out.draw.len();
     library_grid(out, state, assets);
     if !state.drawer_peeks() {
-        out.fade(start, state.drawer_progress(), 1.);
+        out.fade(start, state.drawer_content_alpha(), 1.);
     }
     // The single-row dock floats over the scrolling grid. Taller docks scroll with it.
     favorites_dock(out, state, assets);
@@ -2250,7 +2356,37 @@ fn library_grid(out: &mut Scene, state: &State, assets: &Assets) {
 }
 
 /// The existing System status card owns the only update action.
-fn update_value(state: &State) -> String {
+/// The update card's title key in Settings › System.
+pub fn update_title(state: &State) -> &'static str {
+    if matches!(state.update, crate::update::InstallStatus::Failed(_)) {
+        "updateError"
+    } else if state.available_update.is_some() {
+        "updateAvailable"
+    } else {
+        match state.update_status {
+            crate::update::Status::Unchecked => "checkForUpdates",
+            crate::update::Status::Checking => "checkingUpdates",
+            crate::update::Status::Checked => "latestVersionInstalled",
+            crate::update::Status::Failed => "updateCheckFailed",
+        }
+    }
+}
+
+/// The installed version, and the newest one when an update is available.
+pub fn update_detail(state: &State, assets: &Assets) -> String {
+    let language = state.preferences.language;
+    if let Some(latest) = &state.available_update {
+        language.format(
+            "updateVersions",
+            &[("current", assets.version.trim()), ("latest", latest)],
+        )
+    } else {
+        language.format("currentVersion", &[("current", assets.version.trim())])
+    }
+}
+
+/// The update action's label: check again, install, or the running step.
+pub fn update_value(state: &State) -> String {
     use crate::update::{InstallStatus, Status};
     let language = state.preferences.language;
     match &state.update {
@@ -2285,6 +2421,26 @@ struct Row<'a> {
     selected: bool,
     chevron: bool,
 }
+/// The gradient: on, subtle (uploaded photos only) or off.
+fn gradient_value(preferences: &crate::model::Preferences) -> &'static str {
+    match (
+        preferences.wallpaper_gradient,
+        preferences.subtle_photo_gradient,
+    ) {
+        (false, _) => "stateOff",
+        (true, true) => "gradientSubtle",
+        (true, false) => "stateOn",
+    }
+}
+
+fn gradient_value_width(assets: &Assets, language: Language) -> f32 {
+    ["stateOn", "gradientSubtle", "stateOff"]
+        .into_iter()
+        .map(|key| assets.width(language.t(key), text(18.4, 450, 0.)))
+        .fold(0., f32::max)
+        .ceil()
+}
+
 fn rotation_value_width(assets: &Assets, language: Language) -> f32 {
     ["stateOn", "stateOff"]
         .into_iter()
@@ -2737,11 +2893,16 @@ fn location_settings(out: &mut Scene, state: &State, assets: &Assets) {
         Rect::new(664.2, y + 21.2, 21.6, 21.6),
         c(0xeeeeee, 0.73),
     );
+    let query_text = if state.hardware_editing() && state.keyboard_field == TextField::Location {
+        state.editing_display()
+    } else {
+        state.weather.query.clone()
+    };
     out.text(
-        if state.weather.query.is_empty() {
+        if query_text.is_empty() {
             language.t("cityPostcode")
         } else {
-            &state.weather.query
+            &query_text
         },
         Rect::new(699.4, y + 20.9, 950., 24.),
         text(18.4, 400, -0.02),
@@ -2880,8 +3041,8 @@ fn attributions(out: &mut Scene, state: &State, assets: &Assets) {
     }
 }
 
-fn settings(out: &mut Scene, state: &State, assets: &Assets) {
-    settings_content(out, state, assets);
+fn settings(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime) {
+    settings_content(out, state, assets, now);
     settings_sidebar(out, state, assets);
 }
 
@@ -2982,6 +3143,7 @@ fn settings_sidebar(out: &mut Scene, state: &State, assets: &Assets) {
                 Some(Subpage::AppDrawer) => language.t("appDrawer"),
                 Some(Subpage::RecentApps) => language.t("recentApps"),
                 Some(Subpage::TextRendering) => language.t("textRendering"),
+                Some(Subpage::WebAccess) => language.t("webAccess"),
                 Some(Subpage::Attributions) => language.t("attributions"),
                 _ => "",
             };
@@ -3051,7 +3213,7 @@ fn settings_sidebar(out: &mut Scene, state: &State, assets: &Assets) {
     }
 }
 
-fn settings_content(out: &mut Scene, state: &State, assets: &Assets) {
+fn settings_content(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime) {
     let language = state.preferences.language;
     let s = state.scroll;
     if let Some(subpage) = &state.subpage {
@@ -3067,6 +3229,7 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets) {
                 | Subpage::Shortcuts
                 | Subpage::Greeting
                 | Subpage::Clock
+                | Subpage::WebAccess
                 | Subpage::AppDrawer
                 | Subpage::WidgetPosition(_)
         ) {
@@ -3080,6 +3243,7 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets) {
                 Subpage::Shortcuts => shortcut_settings(out, state, assets),
                 Subpage::Greeting => greeting_settings(out, state, assets),
                 Subpage::Clock => clock_settings(out, state, assets),
+                Subpage::WebAccess => web_access_settings(out, state, assets, now),
                 Subpage::AppDrawer => {
                     for (position, (index, key, icon, value, chevron)) in [
                         (
@@ -3101,6 +3265,17 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets) {
                             "showAppNames",
                             "text-cursor-input",
                             language.t(if state.preferences.show_drawer_app_names {
+                                "stateOn"
+                            } else {
+                                "stateOff"
+                            }),
+                            false,
+                        ),
+                        (
+                            crate::state::SMOOTH_DRAWER_FADE_SETTING,
+                            "smoothDrawerFade",
+                            "motion",
+                            language.t(if state.preferences.smooth_drawer_fade {
                                 "stateOn"
                             } else {
                                 "stateOff"
@@ -3230,6 +3405,7 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets) {
             | Subpage::Shortcuts
             | Subpage::Greeting
             | Subpage::Clock
+            | Subpage::WebAccess
             | Subpage::AppDrawer
             | Subpage::Market(_) => {
                 unreachable!()
@@ -3400,7 +3576,7 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets) {
             let cycle_label = language.t("wallpaperCycle");
             let gradient_label = language.t("wallpaperGradient");
             let gradient_width = (assets.width(gradient_label, text(20.8, 550, -0.02))
-                + rotation_value_width(assets, language)
+                + gradient_value_width(assets, language)
                 + 111.6)
                 .ceil()
                 .min(360.);
@@ -3450,11 +3626,7 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets) {
                     } else {
                         "eye-off"
                     }),
-                    value: Some(language.t(if state.preferences.wallpaper_gradient {
-                        "stateOn"
-                    } else {
-                        "stateOff"
-                    })),
+                    value: Some(language.t(gradient_value(&state.preferences))),
                     description: None,
                     selected: false,
                     chevron: false,
@@ -3569,19 +3741,9 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets) {
             }
         }
         SYSTEM_SECTION => {
+            let start = out.draw.len();
             let rect = Rect::new(640., 164.8 - s, 1120., 220.);
-            let title = if matches!(state.update, crate::update::InstallStatus::Failed(_)) {
-                "updateError"
-            } else if state.available_update.is_some() {
-                "updateAvailable"
-            } else {
-                match state.update_status {
-                    crate::update::Status::Unchecked => "checkForUpdates",
-                    crate::update::Status::Checking => "checkingUpdates",
-                    crate::update::Status::Checked => "latestVersionInstalled",
-                    crate::update::Status::Failed => "updateCheckFailed",
-                }
-            };
+            let title = update_title(state);
             settings_surface(out, rect, 20.);
             out.text(
                 language.t(title),
@@ -3591,14 +3753,7 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets) {
                 false,
             );
             out.text(
-                if let Some(latest) = &state.available_update {
-                    language.format(
-                        "updateVersions",
-                        &[("current", assets.version.trim()), ("latest", latest)],
-                    )
-                } else {
-                    language.format("currentVersion", &[("current", assets.version.trim())])
-                },
+                update_detail(state, assets),
                 Rect::new(rect.x + 24.2, rect.y + 74., rect.w - 48.4, 32.),
                 text(20.8, 450, -0.02).leading(1.4),
                 c(0xeeeeee, 0.73),
@@ -3647,6 +3802,29 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets) {
                     false,
                 ),
                 (9, language.t("resetIconCache"), "refresh", None, false),
+                (
+                    TV_INPUT_ROW,
+                    language.t("tvInput"),
+                    "tv",
+                    match state.tv_input {
+                        TvInput::Known(true) => Some(language.t("stateOn")),
+                        TvInput::Known(false) => Some(language.t("stateOff")),
+                        TvInput::Unknown | TvInput::Busy => Some("…"),
+                        TvInput::Unavailable => None,
+                    },
+                    false,
+                ),
+                (
+                    crate::state::WEB_ACCESS_SETTING,
+                    language.t("webAccess"),
+                    "globe",
+                    Some(language.t(if state.preferences.web_access {
+                        "stateOn"
+                    } else {
+                        "stateOff"
+                    })),
+                    true,
+                ),
                 (5, language.t("quitApp"), "power", None, false),
                 (16, language.t("attributions"), "copyright", None, false),
             ]
@@ -3668,7 +3846,7 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets) {
                             408.8
                                 + position as f32 * 84.
                                 + if position > 0 { 16. } else { 0. }
-                                + if position > 2 { 16. } else { 0. }
+                                + if position > 3 { 16. } else { 0. }
                                 - s,
                             1120.,
                             72.,
@@ -3682,9 +3860,29 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets) {
                     },
                 );
             }
+            group_row_surfaces(&mut out.draw[start..]);
         }
         _ => {}
     }
+}
+
+/// System rows are painted top to bottom. If every glass surface is below all
+/// preceding labels and decorations, all glass can share a draw before the labels.
+fn group_row_surfaces(commands: &mut [Draw]) {
+    let mut bottom: f32 = f32::NEG_INFINITY;
+    for command in commands.iter() {
+        let Some(bounds) = crate::damage::bounds(command) else {
+            return;
+        };
+        if matches!(command, Draw::Glass(..)) {
+            if bounds.y < bottom + 4. {
+                return;
+            }
+        } else {
+            bottom = bottom.max(bounds.y + bounds.h);
+        }
+    }
+    commands.sort_by_key(|command| !matches!(command, Draw::Glass(..)));
 }
 
 fn inputs_settings(out: &mut Scene, state: &State, assets: &Assets) {
@@ -3972,7 +4170,7 @@ fn market_settings(out: &mut Scene, state: &State, assets: &Assets, kind: HomeWi
     let config = crate::markets::settings(&state.preferences, kind);
     let editing = state.text_input_active() && state.keyboard_field == TextField::Market(kind);
     let draft = if editing {
-        format!("{}|", state.editing_text())
+        state.editing_display()
     } else {
         config.symbol.clone()
     };
@@ -4063,7 +4261,7 @@ fn greeting_settings(out: &mut Scene, state: &State, assets: &Assets) {
     let language = state.preferences.language;
     let editing = state.text_input_active() && state.keyboard_field == TextField::GreetingName;
     let value = if editing {
-        format!("{}|", state.editing_text())
+        state.editing_display()
     } else {
         state.preferences.greeting_name.clone()
     };
@@ -4157,7 +4355,7 @@ fn input_name_rows(out: &mut Scene, state: &State, assets: &Assets, id: &str, y:
     let custom = state.preferences.input_names.get(id);
     let editing = state.text_input_active() && state.keyboard_field == TextField::InputName;
     let description = if editing {
-        format!("{}|", state.input_name)
+        state.editing_display()
     } else {
         custom
             .cloned()
@@ -4239,6 +4437,113 @@ fn settings_surface(out: &mut Scene, rect: Rect, radius: f32) {
     out.glass(rect, radius);
 }
 
+fn web_access_settings(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime) {
+    let language = state.preferences.language;
+    let s = state.scroll;
+    row(
+        out,
+        state,
+        assets,
+        Row {
+            target: Target::WebAccessToggle,
+            rect: Rect::new(640., 164.8 - s, 1120., 90.7),
+            title: language.t("webAccessToggle"),
+            icon: Some("globe"),
+            value: Some(language.t(if state.preferences.web_access {
+                "stateOn"
+            } else {
+                "stateOff"
+            })),
+            description: Some(language.t("webAccessToggleHint")),
+            selected: false,
+            chevron: false,
+        },
+    );
+    row(
+        out,
+        state,
+        assets,
+        Row {
+            target: Target::WebAccessPair,
+            rect: Rect::new(640., 267.5 - s, 1120., 72.),
+            title: language.t("webAccessPair"),
+            icon: Some("arrow"),
+            value: None,
+            description: None,
+            selected: false,
+            chevron: false,
+        },
+    );
+    let timestamp = |seconds: u64| {
+        let Ok(at) = OffsetDateTime::from_unix_timestamp(seconds as i64) else {
+            return "?".to_owned();
+        };
+        let at = at.to_offset(now.offset());
+        format!("{} {:02}:{:02}", at.date(), at.hour(), at.minute())
+    };
+    for (index, device) in state.web_devices.iter().enumerate() {
+        let seen = device.last_seen.max(device.paired);
+        let details = language.format(
+            "webDeviceDetails",
+            &[
+                ("paired", &timestamp(device.paired)),
+                ("seen", &timestamp(seen)),
+                (
+                    "ip",
+                    &device
+                        .last_ip
+                        .map_or_else(|| "-".to_owned(), |ip| ip.to_string()),
+                ),
+            ],
+        );
+        row(
+            out,
+            state,
+            assets,
+            Row {
+                target: Target::WebAccessDevice(device.id.clone()),
+                rect: Rect::new(640., 371.5 + index as f32 * 102.7 - s, 1120., 90.7),
+                title: &device.name,
+                icon: Some("circle-minus"),
+                value: Some(language.t("webRemove")),
+                description: Some(&details),
+                selected: false,
+                chevron: false,
+            },
+        );
+    }
+    if !state.web_devices.is_empty() {
+        row(
+            out,
+            state,
+            assets,
+            Row {
+                target: Target::WebAccessRevokeAll,
+                rect: Rect::new(
+                    640.,
+                    383.5 + state.web_devices.len() as f32 * 102.7 - s,
+                    1120.,
+                    72.,
+                ),
+                title: language.t("webRevokeAll"),
+                icon: Some("circle-minus"),
+                value: None,
+                description: None,
+                selected: false,
+                chevron: false,
+            },
+        );
+    } else {
+        out.text(
+            language.t("webAccessNoDevices"),
+            Rect::new(640., 383.5 - s, 1120., 32.),
+            text(19., 400, 0.),
+            c(0xffffff, 0.6),
+            true,
+        );
+    }
+}
+
 fn shortcut_settings(out: &mut Scene, state: &State, assets: &Assets) {
     let language = state.preferences.language;
     let tiles = &state.preferences.custom_tiles;
@@ -4314,7 +4619,7 @@ fn shorten(text: &str) -> String {
 }
 
 /// A custom name such as "PS5" can choose the icon; otherwise the TV's label.
-fn input_icon(input: &Input, custom: Option<&str>) -> &'static str {
+pub fn input_icon(input: &Input, custom: Option<&str>) -> &'static str {
     if input.is_usb_storage() {
         return "usb";
     }
@@ -5329,11 +5634,20 @@ mod tests {
             root: PathBuf::new(),
             version: "test".into(),
             metrics: BTreeMap::from([
-                ("display-500".into(), BTreeMap::from([('W', 1.)])),
-                ("500".into(), BTreeMap::from([('W', 1.2)])),
+                (
+                    "display-500".into(),
+                    crate::font_metrics::Advances::Individual(BTreeMap::from([('W', 1.)])),
+                ),
+                (
+                    "500".into(),
+                    crate::font_metrics::Advances::Individual(BTreeMap::from([('W', 1.2)])),
+                ),
                 (
                     "fallback-500".into(),
-                    BTreeMap::from([('界', 1.), ('한', 1.)]),
+                    crate::font_metrics::Advances::Individual(BTreeMap::from([
+                        ('界', 1.),
+                        ('한', 1.),
+                    ])),
                 ),
             ]),
             artwork: crate::app_artwork::Service::new(false),
@@ -5411,7 +5725,7 @@ mod tests {
             let label = language.t("uploadWallpaper");
             let label_width = assets.width(label, text(20.8, 550, -0.02));
             let mut scene = Scene::new();
-            settings(&mut scene, &state, &assets);
+            settings(&mut scene, &state, &assets, OffsetDateTime::UNIX_EPOCH);
             let button = scene
                 .controls
                 .iter()
@@ -5442,7 +5756,7 @@ mod tests {
         for enabled in [false, true] {
             state.preferences.wallpaper_cycle = enabled;
             let mut scene = Scene::new();
-            settings(&mut scene, &state, &assets);
+            settings(&mut scene, &state, &assets, OffsetDateTime::UNIX_EPOCH);
             let button = scene
                 .controls
                 .iter()
