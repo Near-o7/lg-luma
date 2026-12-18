@@ -7,7 +7,6 @@ import { generateVectorAssets } from './vector-assets.mjs';
 const root = path.resolve(import.meta.dirname, '..');
 const source = path.join(root, 'assets');
 const out = path.join(root, '.build/assets');
-const highResolution = process.argv.includes('--4k');
 // Original raster artwork stays separate and replaceable, with its licenses/source notice.
 await fs.cp(path.join(source, 'weather'), path.join(out, 'weather'), { recursive: true });
 // Retire generated dumps from older asset caches as well as the source assets.
@@ -39,15 +38,19 @@ if (decoded.error || decoded.status !== 0) {
 await fs.rm(font);
 const cjk = path.join(source, 'fonts/noto-sans-sc.ttf');
 const hangul = path.join(source, 'fonts/noto-sans-kr.ttf');
+const hebrew = path.join(source, 'fonts/noto-sans-hebrew.ttf');
 try {
   await fs.access(cjk);
   await fs.access(hangul);
+  await fs.access(hebrew);
 } catch {
-  throw new Error('Prepare the bundled Chinese and Korean fonts with pnpm assets:fonts first.');
+  throw new Error(
+    'Prepare the bundled Chinese, Korean and Hebrew fonts with pnpm assets:fonts first.',
+  );
 }
 const weights = spawnSync(
   'python3',
-  [path.join(import.meta.dirname, 'font-weights.py'), out, cjk, hangul],
+  [path.join(import.meta.dirname, 'font-weights.py'), out, cjk, hangul, hebrew],
   {
     encoding: 'utf8',
   },
@@ -59,46 +62,46 @@ if (weights.error || weights.status !== 0) {
 }
 await fs.copyFile(path.join(source, 'fonts/ofl.txt'), path.join(out, 'font-license.txt'));
 await fs.copyFile(path.join(source, 'fonts/noto-ofl.txt'), path.join(out, 'font-cjk-license.txt'));
+await fs.copyFile(
+  path.join(source, 'fonts/noto-hebrew-ofl.txt'),
+  path.join(out, 'font-he-license.txt'),
+);
 
 for (const file of ['midnight.svg', 'northern-lights.jpg']) {
   const id = path.parse(file).name;
   const input = path.join(source, 'wallpapers', file);
-  for (const scale of highResolution ? [1, 2] : [1]) {
-    const width = 1920 * scale;
-    const height = 1080 * scale;
-    // Match background-size:cover and each CSS background-position exactly.
-    const photo = await sharp(input, { density: 72 * scale })
-      .resize(width, height, { fit: 'outside' })
-      .png()
-      .toBuffer({ resolveWithObject: true });
-    const image = sharp(photo.data).extract({
-      left: Math.round((photo.info.width - width) / 2),
-      top: Math.round((photo.info.height - height) * 0.45),
-      width,
-      height,
-    });
-    if (id === 'northern-lights') {
-      // Match the saturation of the previously bundled wallpaper.
-      image.recomb([
-        [0.213 + 0.787 * 0.8, 0.715 - 0.715 * 0.8, 0.072 - 0.072 * 0.8],
-        [0.213 - 0.213 * 0.8, 0.715 + 0.285 * 0.8, 0.072 - 0.072 * 0.8],
-        [0.213 - 0.213 * 0.8, 0.715 - 0.715 * 0.8, 0.072 + 0.928 * 0.8],
-      ]);
-    }
-    const data = await image.png().toBuffer();
-    await sharp(data)
-      .jpeg({ quality: 96 })
-      .toFile(path.join(out, 'wallpapers', `${id}-plain${scale === 2 ? '@2x' : ''}.jpg`));
-    const shaded = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 1920 1080"><defs>
+  const width = 1920;
+  const height = 1080;
+  // Match background-size:cover and each CSS background-position exactly.
+  const photo = await sharp(input)
+    .resize(width, height, { fit: 'outside' })
+    .png()
+    .toBuffer({ resolveWithObject: true });
+  const image = sharp(photo.data).extract({
+    left: Math.round((photo.info.width - width) / 2),
+    top: Math.round((photo.info.height - height) * 0.45),
+    width,
+    height,
+  });
+  if (id === 'northern-lights') {
+    // Match the saturation of the previously bundled wallpaper.
+    image.recomb([
+      [0.213 + 0.787 * 0.8, 0.715 - 0.715 * 0.8, 0.072 - 0.072 * 0.8],
+      [0.213 - 0.213 * 0.8, 0.715 + 0.285 * 0.8, 0.072 - 0.072 * 0.8],
+      [0.213 - 0.213 * 0.8, 0.715 - 0.715 * 0.8, 0.072 + 0.928 * 0.8],
+    ]);
+  }
+  const data = await image.png().toBuffer();
+  await sharp(data)
+    .jpeg({ quality: 96 })
+    .toFile(path.join(out, 'wallpapers', `${id}-plain.jpg`));
+  const shaded = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 1920 1080"><defs>
     <linearGradient id="v" x2="0" y2="1"><stop stop-color="#0d1013" stop-opacity=".24"/><stop offset=".19" stop-color="#0e1115" stop-opacity=".08"/><stop offset=".35" stop-color="#0f1114" stop-opacity=".35"/><stop offset=".63" stop-color="#111317" stop-opacity=".86"/><stop offset=".85" stop-color="#17191d" stop-opacity=".92157"/><stop offset="1" stop-color="#17191d" stop-opacity=".96078"/></linearGradient>
     <linearGradient id="h"><stop stop-color="#111417" stop-opacity=".42"/><stop offset=".75" stop-color="#111417" stop-opacity="0"/></linearGradient></defs>
     <path fill="#17191c" d="M0 0h1920v1080H0z"/><image href="data:image/png;base64,${data.toString('base64')}" width="1920" height="1080" opacity=".92"/><path fill="url(#h)" d="M0 0h1920v1080H0z"/><path fill="url(#v)" d="M0 0h1920v1080H0z"/></svg>`;
-    // This generated SVG embeds a trusted bundled photograph; its data URL can
-    // exceed libxml's default 10 MiB attribute limit at 4K.
-    await sharp(Buffer.from(shaded), { unlimited: true })
-      .jpeg({ quality: 96 })
-      .toFile(path.join(out, 'wallpapers', `${id}${scale === 2 ? '@2x' : ''}.jpg`));
-  }
+  await sharp(Buffer.from(shaded))
+    .jpeg({ quality: 96 })
+    .toFile(path.join(out, 'wallpapers', `${id}.jpg`));
   await sharp(input)
     .resize(480, 270, { fit: 'cover' })
     .jpeg({ quality: 82 })

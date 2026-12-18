@@ -26,6 +26,9 @@ mod input_icon_tests;
 #[path = "glass-home-tests.rs"]
 mod glass_home_tests;
 
+#[path = "control-center-tests.rs"]
+mod control_center_tests;
+
 #[path = "app-sorting-tests.rs"]
 mod app_sorting_tests;
 
@@ -204,15 +207,16 @@ fn scroll_preview_launches_still_show_a_notice_without_sending_requests() {
 #[test]
 fn ui_sounds_default_off_and_toggle_without_moving_controls() {
     assert!(!Preferences::default().ui_sounds);
-    let legacy: Preferences = serde_json::from_value(json!({"hour_24": true})).unwrap();
+    let mut legacy: Preferences = serde_json::from_value(json!({"hour_24": true})).unwrap();
+    legacy.sanitize();
     assert!(!legacy.ui_sounds);
-    assert!(legacy.hour_24);
+    assert_eq!(legacy.clock_hour_24, Some(true));
     for pointer in [false, true] {
         let mut state = ready();
         state.open(2);
-        state.direction(Direction::Right, &controls(&state));
+        state.navigate(Direction::Right);
         for _ in 0..2 {
-            state.direction(Direction::Down, &controls(&state));
+            state.navigate(Direction::Down);
         }
         assert_eq!(state.focus, Target::Setting(11));
         state.pointer = pointer;
@@ -227,7 +231,7 @@ fn ui_sounds_default_off_and_toggle_without_moving_controls() {
         let loaded: Preferences =
             serde_json::from_slice(&serde_json::to_vec(&state.preferences).unwrap()).unwrap();
         assert!(loaded.ui_sounds);
-        assert_eq!(loaded.hour_24, state.preferences.hour_24);
+        assert_eq!(loaded.clock_hour_24, state.preferences.clock_hour_24);
         let after = controls(&state)
             .into_iter()
             .find(|c| c.target == state.focus)
@@ -335,10 +339,10 @@ fn home_return_suppresses_continuing_pointer_motion_until_the_grace_period_ends(
 fn general_settings_follow_the_visible_order_for_remote_navigation() {
     let mut state = ready();
     state.open(2);
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     for index in [1, 4, 11, 13, 12, 2] {
         assert_eq!(state.focus, Target::Setting(index));
-        state.direction(Direction::Down, &controls(&state));
+        state.navigate(Direction::Down);
     }
 }
 
@@ -347,8 +351,6 @@ fn home_relaunch_returns_from_apps_and_settings() {
     for page in [1, 2] {
         let mut state = ready();
         state.open(page);
-        state.query = "YouTube".into();
-        state.filter = 1;
         state.scroll = 400.;
         state.subpage = Some(crate::state::Subpage::Clock);
         state.pointer = true;
@@ -358,8 +360,6 @@ fn home_relaunch_returns_from_apps_and_settings() {
         assert!(state.return_home().is_empty());
         assert_eq!(state.page, Page::Home);
         assert_eq!(state.focus, Target::App("netflix".into()));
-        assert!(state.query.is_empty());
-        assert_eq!(state.filter, 0);
         assert_eq!(state.scroll, 0.);
         assert!(state.subpage.is_none());
         assert!(!state.pointer);
@@ -389,13 +389,11 @@ fn foreground_home_navigation_stays_at_root_and_a_second_delivery_is_harmless() 
     for page in [0, 1, 2] {
         let mut state = ready();
         state.open(page);
-        state.query = "YouTube".into();
         state.pressed = Some(Target::Nav(page));
         for _ in 0..2 {
             assert!(state.return_home().is_empty());
             assert_eq!(state.page, Page::Home);
             assert_eq!(state.drawer_visibility, 0.);
-            assert!(state.query.is_empty());
             assert!(state.pressed.is_none());
             assert!(state.overlay.is_none());
             assert_eq!(state.recents.visibility, 0.);
@@ -456,6 +454,7 @@ fn home_relaunch_dismisses_overlays_without_cancelling_mutations() {
             restore: Target::Nav(1),
         },
         Overlay::WallpaperUpload,
+        Overlay::MapperReset { index: 6 },
         Overlay::UpdateConfirmation {
             version: "4.0.0".into(),
         },
@@ -556,6 +555,71 @@ fn controls(state: &State) -> Vec<crate::state::Control> {
     scene(state).controls
 }
 
+impl State {
+    fn navigate(&mut self, direction: Direction) -> Vec<Effect> {
+        self.direction(direction, &controls(self))
+    }
+
+    fn has_control(&self, target: &Target) -> bool {
+        controls(self)
+            .iter()
+            .any(|control| &control.target == target)
+    }
+}
+
+impl view::Scene {
+    #[track_caller]
+    fn require_control(&self, target: &Target) -> &crate::state::Control {
+        self.controls
+            .iter()
+            .find(|control| &control.target == target)
+            .unwrap_or_else(|| panic!("missing control: {target:?}"))
+    }
+}
+
+/// The scene in left-to-right coordinates: for a mirrored (Hebrew) layout the
+/// mirror is undone, so per-language geometry checks apply to every language.
+fn ltr_scene(state: &State) -> view::Scene {
+    let mut scene = scene(state);
+    if state.layout_rtl() {
+        scene.mirror();
+    }
+    scene
+}
+
+fn ltr_controls(state: &State) -> Vec<crate::state::Control> {
+    ltr_scene(state).controls
+}
+
+/// The remote direction that advances in reading order, e.g. from sidebar to content.
+fn inward(state: &State) -> Direction {
+    if state.layout_rtl() {
+        Direction::Left
+    } else {
+        Direction::Right
+    }
+}
+
+#[test]
+fn hebrew_left_reveals_the_next_offscreen_favorite() {
+    let mut state = ready();
+    state.preferences.language = crate::i18n::Language::He;
+    let favorites: Vec<_> = state
+        .inventory
+        .apps
+        .iter()
+        .take(7)
+        .map(|app| app.id.clone())
+        .collect();
+    state.preferences.favorites = Some(favorites.clone());
+    state.focus = Target::App(favorites[5].clone());
+    state.navigate(Direction::Left);
+    state.reveal_focus(&controls(&state));
+    assert_eq!(state.focus, Target::App(favorites[6].clone()));
+    let rect = scene(&state).require_control(&state.focus).rect;
+    assert!((rect.x - crate::state::HOME_STRIP_LEFT).abs() < 0.1);
+}
+
 #[test]
 fn favorites_stay_inside_their_card_for_drawing_hits_and_wheel() {
     let mut state = ready();
@@ -622,9 +686,9 @@ fn widening_favorites_does_not_widen_apps_or_unclip_offscreen_rows() {
 #[test]
 fn remote_routes_from_header_and_back_through_settings() {
     let mut state = ready();
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::App("netflix".into()));
-    state.direction(Direction::Up, &controls(&state));
+    state.navigate(Direction::Up);
     assert_eq!(state.focus, state.first_input_target());
     state.open(2);
     assert_eq!(state.focus, Target::Sidebar(0));
@@ -657,7 +721,6 @@ fn hiding_keeps_the_management_card_available_for_restoring() {
     state.activate();
     assert!(state.preferences.hidden.is_empty());
     assert_eq!(state.focus, Target::App("netflix".into()));
-    assert_eq!(state.filter, 0);
 }
 
 #[test]
@@ -665,10 +728,7 @@ fn reorder_persists_order_and_keeps_selected_identity() {
     let mut state = ready();
     state.focus = Target::App("netflix".into());
     state.hold();
-    assert_eq!(
-        state.direction(Direction::Right, &controls(&state)),
-        vec![Effect::Save]
-    );
+    assert_eq!(state.navigate(Direction::Right), vec![Effect::Save]);
     assert_eq!(
         &state.preferences.favorites(&state.inventory.apps)[..2],
         &["youtube.leanback.v4", "netflix"]
@@ -835,6 +895,21 @@ fn preferences_round_trip_and_corrupt_data_is_not_silently_overwritten() {
 }
 
 #[test]
+fn hebrew_app_settings_accept_clicks_and_scrolling_in_the_leftmost_column() {
+    let mut state = ready();
+    state.preferences.language = crate::i18n::Language::He;
+    state.open(2);
+    state.pointer_focus(Target::Sidebar(crate::state::APPS_SECTION));
+    let rows = controls(&state);
+    let target = Target::App(state.apps()[2].id.clone());
+    assert_eq!(state.hit_test(&rows, 340., 266.), Some(target));
+    state.wheel_scroll(&rows, Some((1580., 266.)), 0., -1.);
+    assert_eq!(state.scroll, 0.);
+    state.wheel_scroll(&rows, Some((340., 266.)), 0., -1.);
+    assert!(state.scroll > 0.);
+}
+
+#[test]
 fn gallery_and_grid_navigation_scroll_to_keep_focus_visible() {
     let mut state = ready();
     state.set_wallpapers(
@@ -850,12 +925,22 @@ fn gallery_and_grid_navigation_scroll_to_keep_focus_visible() {
     state.open(2);
     state.section = 1;
     state.focus = Target::Background(0);
-    state.direction(Direction::Down, &controls(&state));
+    state.preferences.language = crate::i18n::Language::He;
+    let gallery = controls(&state);
+    assert_eq!(
+        state.hit_test(&gallery, 340., 350.),
+        Some(Target::Background(2))
+    );
+    state.wheel_scroll(&gallery, Some((340., 350.)), 0., -1.);
+    assert!(state.scroll > 0.);
+    state.scroll = 0.;
+    state.preferences.language = crate::i18n::Language::En;
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Background(3));
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Background(6));
     assert_eq!(state.scroll, 0., "the first three gallery rows fit");
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Background(9));
     assert!(state.scroll > 0., "the fourth gallery row must scroll");
     let control = controls(&state)
@@ -865,7 +950,7 @@ fn gallery_and_grid_navigation_scroll_to_keep_focus_visible() {
     let viewport = state.backgrounds_viewport();
     assert!(control.rect.y >= viewport.y);
     assert!(control.rect.y + control.rect.h <= viewport.y + viewport.h);
-    state.direction(Direction::Left, &controls(&state));
+    state.navigate(Direction::Left);
     assert_eq!(state.focus, Target::Sidebar(1));
     state.open(1);
     let last = state.apps().last().unwrap().id.clone();
@@ -915,7 +1000,7 @@ fn gallery_right_crosses_rows_in_gallery_order() {
     state.open(2);
     state.section = 1;
     state.focus = Target::Background(2);
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(state.focus, Target::Background(3));
 }
 
@@ -931,7 +1016,7 @@ fn reordering_skips_hidden_and_unavailable_favorite_slots() {
     state.preferences.hidden.push("youtube.leanback.v4".into());
     state.focus = Target::App("netflix".into());
     state.hold();
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(
         state.preferences.favorites.unwrap(),
         vec!["amazon", "missing", "youtube.leanback.v4", "netflix"]
@@ -952,10 +1037,10 @@ fn settings_header_moves_between_controls_without_switching_pages() {
         .id
         .clone();
     state.focus = Target::Input(last.clone());
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(state.page, Page::Settings);
     assert_eq!(state.focus, Target::SettingsMenu);
-    state.direction(Direction::Left, &controls(&state));
+    state.navigate(Direction::Left);
     assert_eq!(state.page, Page::Settings);
     assert_eq!(state.focus, Target::Input(last));
 }
@@ -965,14 +1050,10 @@ fn greeting_configuration_offers_date_and_name_options() {
     let mut state = ready();
     state.open(2);
     state.focus = Target::Widget(0);
-    assert!(
-        state
-            .direction(Direction::Right, &controls(&state))
-            .is_empty()
-    );
+    assert!(state.navigate(Direction::Right).is_empty());
     assert_eq!(state.subpage, Some(crate::state::Subpage::Greeting));
     assert_eq!(state.focus, Target::DateToggle);
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::DateFormat);
     assert!(!state.text_input_active());
     assert_eq!(
@@ -1044,9 +1125,9 @@ fn legacy_greeting_names_are_restored_and_saved() {
             |draw| matches!(draw, crate::renderer::Draw::Text(label, ..) if label == expected)
         ));
     }
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::DateFormat);
-    state.direction(Direction::Left, &controls(&state));
+    state.navigate(Direction::Left);
     assert_eq!(state.focus, Target::WidgetCell(0));
     assert!(state.subpage.is_none());
 }
@@ -1060,9 +1141,9 @@ fn greeting_name_editing_commits_every_keyboard_route_and_clears_explicitly() {
         state.open(2);
         state.subpage = Some(Subpage::Greeting);
         state.focus = Target::DateFormat;
-        state.direction(Direction::Down, &controls(&state));
+        state.navigate(Direction::Down);
         assert_eq!(state.focus, Target::GreetingName);
-        state.direction(Direction::Right, &controls(&state));
+        state.navigate(Direction::Right);
         assert!(state.text_input_active());
         assert!(state.editing_text().is_empty());
         state.text("  小明X");
@@ -1093,7 +1174,7 @@ fn greeting_name_editing_commits_every_keyboard_route_and_clears_explicitly() {
         state.text("   ");
         assert!(state.back().is_empty());
         assert_eq!(state.preferences.greeting_name, "小明");
-        state.direction(Direction::Down, &controls(&state));
+        state.navigate(Direction::Down);
         assert_eq!(state.focus, Target::GreetingNameReset);
         assert_eq!(state.activate(), [Effect::Save]);
         assert!(state.preferences.greeting_name.is_empty());
@@ -1110,11 +1191,7 @@ fn native_greeting_name_row_shows_the_live_draft_and_pointer_opens_it() {
     state.open(2);
     state.subpage = Some(crate::state::Subpage::Greeting);
     let rendered = scene(&state);
-    let control = rendered
-        .controls
-        .iter()
-        .find(|control| control.target == Target::GreetingName)
-        .unwrap();
+    let control = rendered.require_control(&Target::GreetingName);
     let (x, y) = control.rect.center();
     assert_eq!(
         state.hit_test(&rendered.controls, x, y),
@@ -1143,7 +1220,7 @@ fn greeting_names_are_sanitized_and_limited_without_changing_unrelated_preferenc
         serde_json::from_value(json!({"greeting_name":"  A\nna\t  ", "hour_24":true})).unwrap();
     preferences.sanitize();
     assert_eq!(preferences.greeting_name, "Ana");
-    assert!(preferences.hour_24);
+    assert_eq!(preferences.clock_hour_24, Some(true));
     preferences.greeting_name = "明".repeat(100);
     preferences.sanitize();
     assert_eq!(
@@ -1169,63 +1246,42 @@ fn greeting_names_are_sanitized_and_limited_without_changing_unrelated_preferenc
 }
 
 #[test]
-fn app_name_settings_are_removed_and_legacy_preferences_are_ignored() {
+fn retired_caption_preferences_do_not_enable_drawer_names() {
     let old: Preferences = serde_json::from_value(
         json!({"show_names": true, "show_home_names": true, "show_app_names": true}),
     )
     .unwrap();
+    assert!(!old.show_drawer_app_names);
     let saved = serde_json::to_value(old).unwrap();
-    assert!(saved.get("show_home_names").is_none());
-    assert!(saved.get("show_app_names").is_none());
-    let mut state = ready();
-    state.open(2);
-    assert!(
-        !controls(&state)
-            .iter()
-            .any(|control| control.target == Target::Setting(0))
-    );
-    assert!(!scene(&state).draw.iter().any(
-        |draw| matches!(draw, crate::renderer::Draw::Text(label, ..) if label == "App names")
-    ));
-    state.direction(Direction::Right, &controls(&state));
-    assert_eq!(state.focus, Target::Setting(1));
+    for key in ["show_names", "show_home_names", "show_app_names"] {
+        assert!(saved.get(key).is_none());
+    }
 }
 
 #[test]
-fn all_app_galleries_are_artwork_only_even_with_legacy_caption_preferences() {
+fn default_galleries_use_artwork_only_cards() {
     let mut state = ready();
-    for (home, apps) in [(false, true), (true, false), (true, true), (false, false)] {
-        state.preferences =
-            serde_json::from_value(json!({"show_home_names": home, "show_app_names": apps}))
-                .unwrap();
-        for page in [0, 1, 2] {
-            state.open(page);
-            if page == 2 {
-                state.section = crate::state::APPS_SECTION;
-            }
-            let scene = scene(&state);
-            let caption = scene.draw.iter().any(
-                |draw| matches!(draw, crate::renderer::Draw::Text(value, ..) if value == "Netflix"),
-            );
-            assert!(!caption, "Home={home}, Apps={apps}, page={page}");
-            let card = scene
-                .controls
-                .iter()
-                .find(|c| {
-                    c.target
-                        == if page != 1 {
-                            Target::App("netflix".into())
-                        } else {
-                            Target::DockApp("netflix".into())
-                        }
-                })
-                .unwrap();
-            assert_eq!(
-                card.rect.h,
-                if page == 2 { 202.5 } else { 154.4 },
-                "Hidden captions must not reserve space"
-            );
+    for page in [0, 1, 2] {
+        state.open(page);
+        if page == 2 {
+            state.section = crate::state::APPS_SECTION;
         }
+        let scene = scene(&state);
+        let caption = scene.draw.iter().any(
+            |draw| matches!(draw, crate::renderer::Draw::Text(value, ..) if value == "Netflix"),
+        );
+        assert!(!caption, "page={page}");
+        let target = if page == 1 {
+            Target::DockApp("netflix".into())
+        } else {
+            Target::App("netflix".into())
+        };
+        let card = scene.require_control(&target);
+        assert_eq!(
+            card.rect.h,
+            if page == 2 { 202.5 } else { 154.4 },
+            "Hidden captions must not reserve space"
+        );
     }
 }
 
@@ -1256,7 +1312,7 @@ fn input_name_actions_only_highlight_the_focused_row_and_keep_the_saved_mode() {
                 _ => None,
             })
             .collect();
-        let focused = scene.controls.iter().find(|c| c.target == target).unwrap();
+        let focused = scene.require_control(&target);
         assert_eq!(highlighted, vec![focused.rect.y]);
         assert!(scene.draw.iter().any(|draw| matches!(draw, crate::renderer::Draw::TintedImage(path, ..) if path.ends_with("check.lvec"))));
         assert_eq!(
@@ -1283,7 +1339,7 @@ fn clock_choices_only_highlight_focus_while_preserving_saved_checkmarks() {
     state.focus = Target::Setting(1);
     state.activate();
     state.activate();
-    for index in 0..2 {
+    for index in 0..crate::model::CLOCK_FORMATS.len() {
         state.pointer_focus(Target::Choice(index));
         let scene = scene(&state);
         let highlighted: Vec<_> = scene
@@ -1298,15 +1354,11 @@ fn clock_choices_only_highlight_focus_while_preserving_saved_checkmarks() {
                 _ => None,
             })
             .collect();
-        let focused = scene
-            .controls
-            .iter()
-            .find(|c| c.target == Target::Choice(index))
-            .unwrap();
+        let focused = scene.require_control(&Target::Choice(index));
         assert_eq!(highlighted, vec![focused.rect.y]);
         let checks = scene.draw.iter().filter(|draw| matches!(draw, crate::renderer::Draw::TintedImage(path, ..) if path.ends_with("check.lvec"))).count();
         assert_eq!(checks, 1);
-        assert!(!state.preferences.hour_24);
+        assert!(!state.hour_24_clock());
         assert!(state.preferences.show_seconds);
     }
 }
@@ -1316,32 +1368,26 @@ fn clock_format_subpage_saves_and_restores_its_parent_row() {
     let mut state = ready();
     state.open(2);
     state.focus = Target::Setting(1);
-    assert!(
-        state
-            .direction(Direction::Right, &controls(&state))
-            .is_empty()
-    );
+    assert!(state.navigate(Direction::Right).is_empty());
     assert_eq!(state.subpage, Some(crate::state::Subpage::Clock));
     assert_eq!(state.focus, Target::ClockFormat);
-    assert!(
-        state
-            .direction(Direction::Right, &controls(&state))
-            .is_empty()
-    );
+    assert!(state.navigate(Direction::Right).is_empty());
     assert_eq!(state.subpage, Some(crate::state::Subpage::ClockFormat));
     assert_eq!(state.focus, Target::Choice(0));
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
+    state.navigate(Direction::Down);
     assert_eq!(state.activate(), vec![Effect::Save]);
-    assert!(state.preferences.hour_24);
+    assert_eq!(state.preferences.clock_hour_24, Some(true));
+    assert!(state.hour_24_clock());
     assert!(!state.preferences.show_seconds);
     assert_eq!(state.subpage, Some(crate::state::Subpage::Clock));
     assert_eq!(state.focus, Target::ClockFormat);
-    state.direction(Direction::Left, &controls(&state));
+    state.navigate(Direction::Left);
     assert!(state.subpage.is_none());
     assert_eq!(state.focus, Target::Setting(1));
     state.activate();
     state.activate();
-    state.direction(Direction::Left, &controls(&state));
+    state.navigate(Direction::Left);
     assert_eq!(state.subpage, Some(crate::state::Subpage::Clock));
     assert_eq!(state.focus, Target::ClockFormat);
     state.back();
@@ -1352,27 +1398,23 @@ fn clock_format_subpage_saves_and_restores_its_parent_row() {
 #[test]
 fn time_format_selects_seconds_without_changing_the_hour_format() {
     let mut state = ready();
-    state.preferences.hour_24 = true;
+    state.preferences.clock_hour_24 = Some(true);
     state.open(2);
     state.focus = Target::Setting(1);
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(state.subpage, Some(crate::state::Subpage::Clock));
     assert!(!state.preferences.show_seconds);
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::ClockTimeFormat);
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(state.subpage, Some(crate::state::Subpage::TimeFormat));
     assert_eq!(state.focus, Target::Choice(0));
-    assert!(
-        !controls(&state)
-            .iter()
-            .any(|c| c.target == Target::Choice(2))
-    );
-    state.direction(Direction::Down, &controls(&state));
+    assert!(!state.has_control(&Target::Choice(2)));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Choice(1));
     assert_eq!(state.activate(), vec![Effect::Save]);
     assert!(state.preferences.show_seconds);
-    assert!(state.preferences.hour_24);
+    assert!(state.hour_24_clock());
     assert_eq!(state.subpage, Some(crate::state::Subpage::Clock));
     assert_eq!(state.focus, Target::ClockTimeFormat);
     state.activate();
@@ -1381,10 +1423,10 @@ fn time_format_selects_seconds_without_changing_the_hour_format() {
     assert_eq!(state.subpage, Some(crate::state::Subpage::Clock));
     assert_eq!(state.focus, Target::ClockTimeFormat);
     state.activate();
-    state.direction(Direction::Up, &controls(&state));
+    state.navigate(Direction::Up);
     assert_eq!(state.activate(), vec![Effect::Save]);
     assert!(!state.preferences.show_seconds);
-    assert!(state.preferences.hour_24);
+    assert!(state.hour_24_clock());
     state.back();
     assert!(state.subpage.is_none());
     assert_eq!(state.focus, Target::Setting(1));
@@ -1422,23 +1464,21 @@ fn system_category_owns_refresh_and_quit_and_restores_sidebar_focus() {
             .iter()
             .any(|c| matches!(c.target, Target::Setting(3 | 5 | 9)))
     );
-    assert!(
-        controls(&state)
-            .iter()
-            .any(|c| c.target == Target::Sidebar(crate::state::SYSTEM_SECTION))
-    );
-    state.focus = Target::Sidebar(crate::state::SYSTEM_SECTION - 1);
-    state.direction(Direction::Down, &controls(&state));
+    assert!(state.has_control(&Target::Sidebar(crate::state::SYSTEM_SECTION)));
+    state.focus = Target::Sidebar(crate::state::WIDGETS_SECTION);
+    state.navigate(Direction::Down);
+    assert_eq!(state.focus, Target::Sidebar(crate::state::REMOTE_SECTION));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Sidebar(crate::state::SYSTEM_SECTION));
     assert_eq!(state.section, crate::state::SYSTEM_SECTION);
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(state.focus, Target::CheckUpdates);
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Setting(7));
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Setting(3));
     assert_eq!(state.activate(), vec![Effect::Reload]);
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Setting(9));
     let preferences = serde_json::to_value(&state.preferences).unwrap();
     assert!(state.activate().is_empty());
@@ -1447,19 +1487,14 @@ fn system_category_owns_refresh_and_quit_and_restores_sidebar_focus() {
         serde_json::to_value(&state.preferences).unwrap(),
         preferences
     );
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Setting(crate::state::TV_INPUT_ROW));
-    state.direction(Direction::Down, &controls(&state));
-    assert_eq!(
-        state.focus,
-        Target::Setting(crate::state::WEB_ACCESS_SETTING)
-    );
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Setting(5));
     assert_eq!(state.activate(), vec![Effect::Quit]);
     state.back();
     assert_eq!(state.focus, Target::Sidebar(crate::state::SYSTEM_SECTION));
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Sidebar(0));
     assert_eq!(state.section, 0);
 }
@@ -1471,14 +1506,7 @@ fn system_maintenance_actions_share_an_icon_and_group_below_text_rendering() {
     state.section = crate::state::SYSTEM_SECTION;
     state.panel_started = None;
     let system = scene(&state);
-    let rect = |index| {
-        system
-            .controls
-            .iter()
-            .find(|control| control.target == Target::Setting(index))
-            .unwrap()
-            .rect
-    };
+    let rect = |index| system.require_control(&Target::Setting(index)).rect;
     let text = rect(7);
     let refresh = rect(3);
     let reset = rect(9);
@@ -1545,14 +1573,14 @@ fn text_rendering_choices_persist_and_back_restores_the_system_row() {
     state.open(2);
     state.section = crate::state::SYSTEM_SECTION;
     state.focus = Target::Setting(7);
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(state.subpage, Some(Subpage::TextRendering));
     assert_eq!(state.focus, Target::Choice(0));
     assert!(scene(&state).draw.iter().any(|draw| matches!(
         draw,
         crate::renderer::Draw::Text(label, ..) if label == "Restart Luma to apply changes."
     )));
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Choice(1));
     assert_eq!(state.activate(), vec![Effect::Save]);
     assert_eq!(state.preferences.text_rendering, TextRendering::Analytic);
@@ -1587,7 +1615,7 @@ fn input_visibility_has_explicit_choices_and_returns_to_the_same_input() {
     state.focus = Target::InputMode(id.clone());
     state.activate();
     assert_eq!(state.focus, Target::Choice(2));
-    state.direction(Direction::Up, &controls(&state));
+    state.navigate(Direction::Up);
     assert_eq!(state.activate(), vec![Effect::Save]);
     assert_eq!(state.preferences.input_modes[&id], InputMode::Off);
     assert_eq!(state.focus, Target::InputMode(id.clone()));
@@ -1607,22 +1635,22 @@ fn background_sidebar_right_focuses_upload_and_ok_restores_the_applied_backgroun
     state.preferences.background = "midnight".into();
     state.focus = Target::Sidebar(1);
     state.section = 1;
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(state.focus, Target::UploadWallpaper);
     assert_eq!(state.preferences.background, "midnight");
     assert!(!state.preferences.wallpaper_cycle);
     assert!(state.overlay.is_none());
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(state.focus, Target::WallpaperGradient);
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(state.focus, Target::WallpaperCycle);
-    state.direction(Direction::Left, &controls(&state));
+    state.navigate(Direction::Left);
     assert_eq!(state.focus, Target::WallpaperGradient);
-    state.direction(Direction::Left, &controls(&state));
+    state.navigate(Direction::Left);
     assert_eq!(state.focus, Target::UploadWallpaper);
-    state.direction(Direction::Left, &controls(&state));
+    state.navigate(Direction::Left);
     assert_eq!(state.focus, Target::Sidebar(1));
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(state.focus, Target::UploadWallpaper);
     state.back();
     state.activate();
@@ -1652,7 +1680,7 @@ fn a_notice_does_not_escape_modal_focus_and_closing_restores_the_app() {
         Target::OpenApp | Target::MoveApp | Target::Option(_)
     )));
     state.focus = Target::Option(1);
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Option(2));
     state.back();
     assert_eq!(state.focus, Target::App("netflix".into()));
@@ -1704,12 +1732,7 @@ fn delete_confirmation_defaults_to_cancel_and_back_restores_side_popup() {
     );
     state.focus = Target::Option(2);
     let focused_scene = scene(&state);
-    let delete_rect = focused_scene
-        .controls
-        .iter()
-        .find(|c| c.target == Target::Option(2))
-        .unwrap()
-        .rect;
+    let delete_rect = focused_scene.require_control(&Target::Option(2)).rect;
     assert!(focused_scene.draw.iter().any(|draw| matches!(draw,
         crate::renderer::Draw::Shape(rect, _, _, color) if rect.x == delete_rect.x && rect.y == delete_rect.y
             && *color == [214. / 255., 59. / 255., 53. / 255., 1.])));
@@ -1738,66 +1761,54 @@ fn delete_confirmation_defaults_to_cancel_and_back_restores_side_popup() {
 }
 
 #[test]
-fn opening_side_popup_preserves_card_artwork_geometry_with_or_without_captions() {
-    for page in [0] {
-        for names in [false, true] {
-            let mut state = ready();
-            state.preferences =
-                serde_json::from_value(json!({"show_app_names": names, "show_home_names": names}))
-                    .unwrap();
-            state.open(page);
-            state.focus = Target::App("netflix".into());
-            let before = scene(&state);
-            let logo_rect = |draws: &[crate::renderer::Draw]| {
-                draws
-                    .iter()
-                    .filter_map(|draw| match draw {
-                        crate::renderer::Draw::Image(path, rect, ..)
-                        | crate::renderer::Draw::TintedImage(path, rect, ..)
-                            if path.contains("netflix") =>
-                        {
-                            Some([rect.x, rect.y, rect.w, rect.h])
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let original = logo_rect(&before.draw);
-            assert!(!original.is_empty());
-            state.options();
-            let lifted = logo_rect(&scene(&state).draw);
-            assert_eq!(lifted.len(), original.len() * 2);
-            for (actual, expected) in lifted.iter().zip(original.iter().cycle()) {
-                for (a, b) in actual.iter().zip(expected) {
-                    assert!(
-                        (a - b).abs() < 0.001,
-                        "Artwork bounds changed: {actual:?} vs {expected:?}"
-                    );
+fn opening_side_popup_preserves_home_card_artwork_geometry() {
+    let mut state = ready();
+    state.open(0);
+    state.focus = Target::App("netflix".into());
+    let before = scene(&state);
+    let logo_rect = |draws: &[crate::renderer::Draw]| {
+        draws
+            .iter()
+            .filter_map(|draw| match draw {
+                crate::renderer::Draw::Image(path, rect, ..)
+                | crate::renderer::Draw::TintedImage(path, rect, ..)
+                    if path.contains("netflix") =>
+                {
+                    Some([rect.x, rect.y, rect.w, rect.h])
                 }
-            }
-            let hearts = |draws: &[crate::renderer::Draw]| {
-                draws
-                    .iter()
-                    .filter_map(|draw| match draw {
-                        crate::renderer::Draw::Image(path, rect, ..)
-                        | crate::renderer::Draw::TintedImage(path, rect, ..)
-                            if path.contains("heart-filled") && rect.x < 350. =>
-                        {
-                            Some([rect.x, rect.y, rect.w, rect.h])
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let original_hearts = hearts(&before.draw);
-            assert_eq!(original_hearts.len(), usize::from(page == 1));
-            let popup_hearts = hearts(&scene(&state).draw);
-            assert_eq!(popup_hearts.len(), original_hearts.len() + 1);
-            if page == 1 {
-                assert_eq!(popup_hearts, vec![original_hearts[0], original_hearts[0]]);
-            }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let original = logo_rect(&before.draw);
+    assert!(!original.is_empty());
+    state.options();
+    let lifted = logo_rect(&scene(&state).draw);
+    assert_eq!(lifted.len(), original.len() * 2);
+    for (actual, expected) in lifted.iter().zip(original.iter().cycle()) {
+        for (a, b) in actual.iter().zip(expected) {
+            assert!(
+                (a - b).abs() < 0.001,
+                "Artwork bounds changed: {actual:?} vs {expected:?}"
+            );
         }
     }
+    let hearts = |draws: &[crate::renderer::Draw]| {
+        draws
+            .iter()
+            .filter_map(|draw| match draw {
+                crate::renderer::Draw::Image(path, rect, ..)
+                | crate::renderer::Draw::TintedImage(path, rect, ..)
+                    if path.contains("heart-filled") && rect.x < 350. =>
+                {
+                    Some([rect.x, rect.y, rect.w, rect.h])
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(hearts(&before.draw).is_empty());
+    assert_eq!(hearts(&scene(&state).draw).len(), 1);
 }
 
 #[test]
@@ -1828,11 +1839,7 @@ fn protected_apps_cannot_be_deleted_through_ui_or_worker() {
         state.open(1);
         state.focus = Target::App(id.into());
         state.options();
-        assert!(
-            !controls(&state)
-                .iter()
-                .any(|c| c.target == Target::Option(2))
-        );
+        assert!(!state.has_control(&Target::Option(2)));
         state.focus = Target::Option(2);
         assert!(state.activate().is_empty());
         assert!(matches!(state.overlay, Some(Overlay::Options { .. })));
@@ -1900,11 +1907,7 @@ fn deletion_is_single_flight_and_only_success_cleans_up_preferences() {
             cancel_after.h
         ]
     );
-    assert!(
-        !controls(&state)
-            .iter()
-            .any(|c| c.target == Target::ConfirmDelete)
-    );
+    assert!(!state.has_control(&Target::ConfirmDelete));
     state.focus = Target::ConfirmDelete;
     assert!(state.activate().is_empty());
     assert!(state.uninstall_response("other".into(), Ok(())).is_empty());
@@ -2053,7 +2056,7 @@ fn reduced_motion_disables_panel_wallpaper_and_notification_animation() {
 }
 
 #[test]
-fn pinning_a_hidden_app_restores_it_and_leaves_hidden_when_empty() {
+fn pinning_a_hidden_app_restores_it() {
     let mut state = ready();
     manage_apps(&mut state);
     state.preferences.hidden.push("org.jellyfin.webos".into());
@@ -2063,7 +2066,6 @@ fn pinning_a_hidden_app_restores_it_and_leaves_hidden_when_empty() {
     state.focus = Target::Option(0);
     state.activate();
     assert!(state.preferences.hidden.is_empty());
-    assert_eq!(state.filter, 0);
     assert!(
         state
             .preferences
@@ -2081,9 +2083,9 @@ fn weather_location_keyboard_back_and_sidebar_routes_restore_focus() {
     state.section = crate::state::WIDGETS_SECTION;
     state.activate();
     assert_eq!(state.focus, Target::WidgetAdd);
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::WidgetCell(0));
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::WidgetCell(6));
     state.activate();
     assert_eq!(
@@ -2100,7 +2102,7 @@ fn weather_location_keyboard_back_and_sidebar_routes_restore_focus() {
     assert_eq!(state.focus, Target::WeatherSearch);
     assert_eq!(state.weather.query, "Vienna");
     assert_eq!(state.subpage, Some(crate::state::Subpage::WeatherLocation));
-    state.direction(Direction::Left, &controls(&state));
+    state.navigate(Direction::Left);
     assert_eq!(state.focus, Target::WeatherLocation);
     assert_eq!(state.subpage, Some(crate::state::Subpage::Weather));
     state.back();
@@ -2136,7 +2138,7 @@ fn weather_units_save_without_replacing_celsius_cache_and_removal_keeps_city() {
     state.focus = Target::WeatherTemperature;
     state.activate();
     assert_eq!(state.focus, Target::Choice(0));
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.activate(), vec![Effect::Save]);
     assert_eq!(
         state.preferences.temperature_unit,
@@ -2201,18 +2203,18 @@ fn language_selection_restores_its_parent_and_is_saved_with_preferences() {
     let mut state = ready();
     state.open(2);
     state.focus = Target::Setting(4);
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(state.subpage, Some(crate::state::Subpage::Language));
     assert_eq!(
         state.focus,
         Target::Choice(crate::i18n::Language::En.index())
     );
-    state.direction(Direction::Up, &controls(&state));
+    state.navigate(Direction::Up);
     assert_eq!(state.activate(), vec![Effect::Save]);
     assert_eq!(state.preferences.language, crate::i18n::Language::De);
     assert_eq!(state.focus, Target::Setting(4));
     state.activate();
-    state.direction(Direction::Left, &controls(&state));
+    state.navigate(Direction::Left);
     assert_eq!(state.focus, Target::Setting(4));
 }
 
@@ -2225,9 +2227,9 @@ fn language_picker_round_trip_and_scroll_boundary_after_hungarian() {
     state.open(2);
     state.focus = Target::Setting(4);
     state.activate();
-    assert_eq!(state.focus, Target::Choice(15));
-    for _ in 0..14 {
-        state.direction(Direction::Up, &controls(&state));
+    assert_eq!(state.focus, Target::Choice(Language::Zh.index()));
+    for _ in Language::De.index()..Language::Zh.index() {
+        state.navigate(Direction::Up);
     }
     assert_eq!(state.focus, Target::Choice(Language::De.index()));
     assert_eq!(state.activate(), vec![Effect::Save]);
@@ -2239,11 +2241,11 @@ fn language_picker_round_trip_and_scroll_boundary_after_hungarian() {
     state.focus = Target::Setting(4);
     state.activate();
     for _ in 0..7 {
-        state.direction(Direction::Down, &controls(&state));
+        state.navigate(Direction::Down);
     }
     assert_eq!(state.focus, Target::Choice(Language::Pt.index()));
     assert_eq!(state.scroll, 0.);
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Choice(Language::Sv.index()));
     assert!(state.scroll > 0.);
     let selected = controls(&state)
@@ -2261,10 +2263,10 @@ fn remote_can_select_and_restore_every_language() {
         state.focus = Target::Setting(4);
         state.activate();
         for _ in 0..crate::i18n::Language::En.index() {
-            state.direction(Direction::Up, &controls(&state));
+            state.navigate(Direction::Up);
         }
         for _ in 0..index {
-            state.direction(Direction::Down, &controls(&state));
+            state.navigate(Direction::Down);
         }
         assert_eq!(state.focus, Target::Choice(index));
         let focused = controls(&state)
@@ -2371,8 +2373,7 @@ fn unrelated_app_ids_and_titles_keep_their_installed_artwork() {
     ] {
         let app = App::new(id, title);
         assert_eq!(
-            (app.brand.as_str(), app.category.as_str()),
-            ("generic", "Utilities"),
+            app.brand, "generic",
             "An unrelated application must not be rebranded: {id} / {title}"
         );
     }
@@ -2394,41 +2395,36 @@ fn curated_branding_does_not_use_title_words_or_partial_id_matches() {
     ] {
         let app = App::new(id, title);
         assert_eq!(
-            (app.brand.as_str(), app.category.as_str()),
-            ("generic", "Utilities"),
+            app.brand, "generic",
             "Only an exact app ID may select curated artwork: {id} / {title}"
         );
     }
 }
 
 #[test]
-fn known_app_ids_preserve_the_curated_brands_and_categories() {
+fn known_app_ids_keep_their_artwork() {
     let apps = demo_inventory().apps;
     let expected = [
-        ("com.webos.app.livetv", "live-tv", "Streaming"),
-        ("netflix", "netflix", "Streaming"),
-        ("youtube.leanback.v4", "youtube", "Streaming"),
-        ("com.apple.appletv", "apple-tv", "Streaming"),
-        ("com.disney.disneyplus-prod", "disney-plus", "Streaming"),
-        ("amazon", "prime-video", "Streaming"),
-        ("plex", "plex", "Streaming"),
-        ("spotify-beehive", "spotify", "Music"),
-        ("org.jellyfin.webos", "jellyfin", "Streaming"),
-        ("org.xbmc.kodi", "kodi", "Streaming"),
-        ("com.limelight.webos", "moonlight", "Gaming"),
-        ("org.webosbrew.hbchannel", "homebrew", "Utilities"),
-        ("com.webos.app.browser", "browser", "Utilities"),
-        ("com.arte.tv", "arte", "Streaming"),
-        ("de.zdf.app.zdfm3", "zdf", "Streaming"),
-        ("ard.mediathek", "das-erste", "Streaming"),
+        ("com.webos.app.livetv", "live-tv"),
+        ("netflix", "netflix"),
+        ("youtube.leanback.v4", "youtube"),
+        ("com.apple.appletv", "apple-tv"),
+        ("com.disney.disneyplus-prod", "disney-plus"),
+        ("amazon", "prime-video"),
+        ("plex", "plex"),
+        ("spotify-beehive", "spotify"),
+        ("org.jellyfin.webos", "jellyfin"),
+        ("org.xbmc.kodi", "kodi"),
+        ("com.limelight.webos", "moonlight"),
+        ("org.webosbrew.hbchannel", "homebrew"),
+        ("com.webos.app.browser", "browser"),
+        ("com.arte.tv", "arte"),
+        ("de.zdf.app.zdfm3", "zdf"),
+        ("ard.mediathek", "das-erste"),
     ];
-    for (id, brand, category) in expected {
+    for (id, brand) in expected {
         let app = apps.iter().find(|app| app.id == id).unwrap();
-        assert_eq!(
-            (app.brand.as_str(), app.category.as_str()),
-            (brand, category),
-            "Known app {id} must retain its curated brand and category"
-        );
+        assert_eq!(app.brand, brand, "Known app {id} must retain its brand");
     }
 }
 
@@ -2552,13 +2548,9 @@ fn remote_renames_and_resets_an_input_from_its_settings_page() {
     state.focus = Target::InputMode(id.clone());
     state.activate();
     assert_eq!(state.focus, Target::Choice(2));
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::InputRename);
-    assert!(
-        !controls(&state)
-            .iter()
-            .any(|c| c.target == Target::InputNameReset)
-    );
+    assert!(!state.has_control(&Target::InputNameReset));
     state.activate();
     assert!(matches!(state.overlay, Some(Overlay::Keyboard)));
     state.text("DENONX");
@@ -2574,15 +2566,15 @@ fn remote_renames_and_resets_an_input_from_its_settings_page() {
     state.activate();
     assert!(state.finish_text_input().is_empty());
     assert_eq!(state.preferences.input_names[&id], "DENON");
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::InputNameReset);
     assert_eq!(state.activate(), vec![Effect::Save]);
     assert!(state.preferences.input_names.is_empty());
     assert_eq!(state.focus, Target::InputRename);
-    state.direction(Direction::Up, &controls(&state));
+    state.navigate(Direction::Up);
     assert_eq!(state.focus, Target::Choice(2));
     state.focus = Target::InputRename;
-    state.direction(Direction::Left, &controls(&state));
+    state.navigate(Direction::Left);
     assert_eq!(state.focus, Target::InputMode(id));
     assert_eq!(state.subpage, None);
 }
@@ -3013,7 +3005,7 @@ fn shortcut_settings_offer_qr_editing_and_a_test_remove_popup() {
             .any(|control| matches!(control.target, Target::TileRemove(_)))
     );
     assert!(!page.draw.iter().any(|draw| matches!(draw, crate::renderer::Draw::TintedImage(path, rect, ..) if path.ends_with("right.lvec") && rect.x >= 640.)));
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Tile(tile.id.clone()));
     state.activate();
     assert_eq!(state.focus, Target::TileTest(tile.id.clone()));
@@ -3036,7 +3028,7 @@ fn shortcut_settings_offer_qr_editing_and_a_test_remove_popup() {
     state.back();
     assert_eq!(state.focus, Target::Tile(tile.id.clone()));
     state.activate();
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::TileRemove(tile.id.clone()));
     assert_eq!(state.activate(), vec![Effect::Save]);
     assert!(state.preferences.custom_tiles.is_empty());
@@ -3076,18 +3068,15 @@ fn widgets_group_existing_settings_and_restore_each_parent_without_changing_pref
     }]);
     let saved = serde_json::to_value(&state.preferences).unwrap();
     state.open(2);
-    assert_eq!(SECTION_COUNT, 6);
-    assert!(
-        !controls(&state)
-            .iter()
-            .any(|control| control.target == Target::Setting(6))
-    );
-    state.direction(Direction::Down, &controls(&state));
-    state.direction(Direction::Down, &controls(&state));
-    state.direction(Direction::Down, &controls(&state));
-    state.direction(Direction::Down, &controls(&state));
+    assert_eq!(SECTION_COUNT, 8);
+    assert!(!state.has_control(&Target::Setting(6)));
+    state.navigate(Direction::Down);
+    state.navigate(Direction::Down);
+    state.navigate(Direction::Down);
+    state.navigate(Direction::Down);
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Sidebar(WIDGETS_SECTION));
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(state.focus, Target::WidgetAdd);
     let widget_order: Vec<_> = controls(&state)
         .into_iter()
@@ -3105,7 +3094,7 @@ fn widgets_group_existing_settings_and_restore_each_parent_without_changing_pref
         assert!(state.subpage.is_none());
         assert_eq!(state.focus, Target::Widget(index + 2));
     }
-    state.direction(Direction::Left, &controls(&state));
+    state.navigate(Direction::Left);
     assert_eq!(state.focus, Target::Sidebar(WIDGETS_SECTION));
     assert_eq!(serde_json::to_value(&state.preferences).unwrap(), saved);
     state.inventory.inputs.clear();
@@ -3114,7 +3103,7 @@ fn widgets_group_existing_settings_and_restore_each_parent_without_changing_pref
     assert_eq!(state.subpage, None);
     assert_eq!(state.focus, Target::Setting(3));
     assert_eq!(state.activate(), vec![Effect::Reload]);
-    state.direction(Direction::Left, &controls(&state));
+    state.navigate(Direction::Left);
     assert_eq!(state.focus, Target::Sidebar(crate::state::INPUTS_SECTION));
 }
 
@@ -3163,7 +3152,7 @@ fn widgets_are_localized_without_legacy_sidebar_entries() {
                 .iter()
                 .filter(|c| matches!(c.target, Target::Sidebar(_)))
                 .count(),
-            6
+            crate::state::SECTION_COUNT
         );
         assert_eq!(
             page.controls
@@ -3197,7 +3186,7 @@ fn shortcut_list_scroll_and_pointer_focus_preserve_control_positions() {
     state.focus = Target::Widget(2);
     state.activate();
     for _ in 0..20 {
-        state.direction(Direction::Down, &controls(&state));
+        state.navigate(Direction::Down);
     }
     assert_eq!(state.focus, Target::Tile("custom.tile-19".into()));
     assert!(state.scroll > 0.);
@@ -3286,11 +3275,7 @@ fn language_list_scrolls_under_fixed_ui_without_clipping_or_fades() {
             .iter()
             .any(|draw| matches!(draw, Draw::Clip(Some(_)) | Draw::EdgeFade(Some(_))))
     );
-    let first = rendered
-        .controls
-        .iter()
-        .find(|control| control.target == Target::Choice(0))
-        .unwrap();
+    let first = rendered.require_control(&Target::Choice(0));
     assert!(first.rect.y < state.content_viewport().y);
     let last_language = rendered
         .draw
@@ -3314,11 +3299,7 @@ fn language_list_scrolls_under_fixed_ui_without_clipping_or_fades() {
             .unwrap();
         assert!(fixed > last_language);
     }
-    let nav = rendered
-        .controls
-        .iter()
-        .find(|control| control.target == Target::SettingsMenu)
-        .unwrap();
+    let nav = rendered.require_control(&Target::SettingsMenu);
     let (x, y) = nav.rect.center();
     assert_eq!(
         state.hit_test(&rendered.controls, x, y),
@@ -3339,11 +3320,7 @@ fn drawer_grid_is_clipped_below_the_fixed_dock() {
             |draw| matches!(draw, Draw::Clip(Some(rect)) if rect.y == state.apps_viewport().y)
         )
     );
-    let nav = rendered
-        .controls
-        .iter()
-        .find(|control| control.target == Target::SettingsMenu)
-        .unwrap();
+    let nav = rendered.require_control(&Target::SettingsMenu);
     let (x, y) = nav.rect.center();
     assert_eq!(
         state.hit_test(&rendered.controls, x, y),
@@ -3353,97 +3330,48 @@ fn drawer_grid_is_clipped_below_the_fixed_dock() {
 
 #[test]
 fn pinned_dock_stays_fixed_above_scrolling_cards_and_keeps_pointer_priority() {
-    for names in [false, true] {
-        let mut state = ready();
-        state.open(1);
-        state.drawer_visibility = 1.;
-        state.preferences = serde_json::from_value(json!({"show_home_names": names})).unwrap();
-        let before = controls(&state);
-        state.scroll = 200.;
-        let rendered = scene(&state);
-        for control in before
-            .iter()
-            .filter(|control| matches!(control.target, Target::InputsMenu | Target::SettingsMenu))
-        {
-            let fixed = rendered
-                .controls
-                .iter()
-                .find(|item| item.target == control.target)
-                .unwrap();
-            assert_eq!(fixed.rect.y, control.rect.y);
-            assert!(!fixed.scrollable);
-            let (x, y) = fixed.rect.center();
-            assert_eq!(
-                state.hit_test(&rendered.controls, x, y),
-                Some(fixed.target.clone())
-            );
-        }
-        let pinned = rendered
-            .controls
-            .iter()
-            .find(|control| matches!(control.target, Target::DockApp(_)))
-            .unwrap();
-        let (x, y) = pinned.rect.center();
+    let mut state = ready();
+    state.open(1);
+    state.drawer_visibility = 1.;
+    let before = controls(&state);
+    state.scroll = 200.;
+    let rendered = scene(&state);
+    for control in before
+        .iter()
+        .filter(|control| matches!(control.target, Target::InputsMenu | Target::SettingsMenu))
+    {
+        let fixed = rendered.require_control(&control.target);
+        assert_eq!(fixed.rect.y, control.rect.y);
+        assert!(!fixed.scrollable);
+        let (x, y) = fixed.rect.center();
         assert_eq!(
             state.hit_test(&rendered.controls, x, y),
-            Some(pinned.target.clone())
+            Some(fixed.target.clone())
         );
-        let first = before
-            .iter()
-            .find(|control| matches!(control.target, Target::App(_)))
-            .unwrap();
-        let scrolled = rendered
-            .controls
-            .iter()
-            .find(|control| control.target == first.target)
-            .unwrap();
-        assert_eq!(first.rect.y - scrolled.rect.y, state.scroll);
-        state.focus = first.target.clone();
-        state.reveal_focus(&rendered.controls);
-        let revealed = controls(&state)
-            .into_iter()
-            .find(|control| control.target == first.target)
-            .unwrap();
-        assert!(revealed.rect.y >= state.apps_viewport().y);
     }
-}
-
-#[test]
-fn app_drawer_has_no_categories_or_search() {
-    let mut state = ready();
-    state.open(1);
-    state.drawer_visibility = 1.;
-    let rendered = scene(&state);
-    assert!(
-        !rendered
-            .controls
-            .iter()
-            .any(|control| matches!(control.target, Target::Filter(_) | Target::Search))
-    );
-    assert!(
-        rendered
-            .controls
-            .iter()
-            .any(|control| matches!(control.target, Target::App(_)))
-    );
-}
-
-#[test]
-fn drawer_ignores_stale_search_and_category_state() {
-    let mut state = ready();
-    state.open(1);
-    state.drawer_visibility = 1.;
-    let original: Vec<_> = state.apps().iter().map(|app| app.id.clone()).collect();
-    state.filter = 1;
-    state.query = "nonexistent app".into();
+    let pinned = rendered
+        .controls
+        .iter()
+        .find(|control| matches!(control.target, Target::DockApp(_)))
+        .unwrap();
+    let (x, y) = pinned.rect.center();
     assert_eq!(
-        state
-            .apps()
-            .iter()
-            .map(|app| app.id.clone())
-            .collect::<Vec<_>>(),
-        original
+        state.hit_test(&rendered.controls, x, y),
+        Some(pinned.target.clone())
     );
+    let first = before
+        .iter()
+        .find(|control| matches!(control.target, Target::App(_)))
+        .unwrap();
+    let scrolled = rendered.require_control(&first.target);
+    assert_eq!(first.rect.y - scrolled.rect.y, state.scroll);
+    state.focus = first.target.clone();
+    state.reveal_focus(&rendered.controls);
+    let revealed = controls(&state)
+        .into_iter()
+        .find(|control| control.target == first.target)
+        .unwrap();
+    assert!(revealed.rect.y >= state.apps_viewport().y);
 }
 
 #[test]
@@ -3454,11 +3382,7 @@ fn clock_stays_readable_with_combined_greeting_and_no_input_descriptions() {
         state.preferences.language = language;
         let rendered = scene(&state);
         let now = time::OffsetDateTime::UNIX_EPOCH;
-        let label = language.clock(
-            now,
-            state.preferences.hour_24,
-            state.preferences.show_seconds,
-        );
+        let label = language.clock(now, state.hour_24_clock(), state.preferences.show_seconds);
         assert!(rendered.draw.iter().any(|draw| matches!(draw,
             Draw::Text(text, rect, style, ..) if text == &label && style.size == 24. && rect.h >= 24.
         )));
@@ -3483,11 +3407,7 @@ fn clock_stays_readable_with_combined_greeting_and_no_input_descriptions() {
 #[test]
 fn clock_menu_is_aligned_top_right() {
     let rendered = scene(&ready());
-    let button = rendered
-        .controls
-        .iter()
-        .find(|control| control.target == Target::SettingsMenu)
-        .unwrap();
+    let button = rendered.require_control(&Target::SettingsMenu);
     assert_eq!(button.rect.y, 48.);
     assert_eq!(button.rect.h, 64.);
     assert!(button.rect.w > 48. && button.rect.w < 220.);
@@ -3574,17 +3494,17 @@ fn greeting_date_settings_persist_and_restore_parent_focus() {
     }
     state.direction(Direction::Down, &after);
     assert_eq!(state.focus, Target::DateFormat);
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(state.subpage, Some(Subpage::DateFormat));
     assert_eq!(state.focus, Target::Choice(0));
     for index in 1..4 {
-        state.direction(Direction::Down, &controls(&state));
+        state.navigate(Direction::Down);
         assert_eq!(state.focus, Target::Choice(index));
     }
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Choice(0));
     for _ in 0..3 {
-        state.direction(Direction::Down, &controls(&state));
+        state.navigate(Direction::Down);
     }
     assert_eq!(state.focus, Target::Choice(3));
     assert_eq!(state.activate(), vec![Effect::Save]);
@@ -3642,13 +3562,9 @@ fn update_card_shows_both_versions_and_explicitly_starts_installation() {
         state.preferences.language = language;
         state.open(2);
         state.section = crate::state::SYSTEM_SECTION;
-        assert!(
-            !controls(&state)
-                .iter()
-                .any(|control| control.target == Target::InstallUpdate)
-        );
+        assert!(!state.has_control(&Target::InstallUpdate));
         state.available_update = Some("3.99.0".into());
-        let rendered = scene(&state);
+        let rendered = ltr_scene(&state);
         for label in [
             language.t("updateAvailable").to_owned(),
             language.format("installUpdate", &[("version", "3.99.0")]),
@@ -3665,17 +3581,13 @@ fn update_card_shows_both_versions_and_explicitly_starts_installation() {
             );
         }
         state.focus = Target::Sidebar(crate::state::SYSTEM_SECTION);
-        state.direction(Direction::Right, &rendered.controls);
+        state.direction(inward(&state), &rendered.controls);
         assert_eq!(state.focus, Target::InstallUpdate);
         assert_eq!(
             state.activate(),
             vec![Effect::UpdateDownload("3.99.0".into())]
         );
-        let button = rendered
-            .controls
-            .iter()
-            .find(|control| control.target == Target::InstallUpdate)
-            .unwrap();
+        let button = rendered.require_control(&Target::InstallUpdate);
         let (x, y) = button.rect.center();
         assert_eq!(
             state.hit_test(&rendered.controls, x, y),
@@ -3686,7 +3598,12 @@ fn update_card_shows_both_versions_and_explicitly_starts_installation() {
         state.direction(Direction::Down, &rendered.controls);
         assert_eq!(state.focus, Target::Setting(3)); // Refresh apps & inputs.
         state.focus = Target::InstallUpdate;
-        state.direction(Direction::Left, &rendered.controls);
+        let outward = if state.layout_rtl() {
+            Direction::Right
+        } else {
+            Direction::Left
+        };
+        state.direction(outward, &rendered.controls);
         assert_eq!(state.focus, Target::Sidebar(crate::state::SYSTEM_SECTION));
     }
 }
@@ -3711,11 +3628,7 @@ fn update_card_keeps_status_surface_and_button_only_action() {
                 Target::Sidebar(crate::state::SYSTEM_SECTION)
             };
             let rendered = scene(&state);
-            let control = rendered
-                .controls
-                .iter()
-                .find(|control| control.target == target)
-                .unwrap();
+            let control = rendered.require_control(&target);
             assert_eq!(
                 (
                     control.rect.x,
@@ -3813,7 +3726,7 @@ fn v4_upgrade_defaults_to_close_and_requires_explicit_confirmation() {
         assert!(state.back().is_empty());
         assert_eq!(state.focus, Target::InstallUpdate);
         assert!(state.activate().is_empty());
-        state.direction(Direction::Right, &controls(&state));
+        state.navigate(inward(&state));
         assert_eq!(state.focus, Target::ConfirmUpdate);
         assert_eq!(
             state.activate(),
@@ -3850,11 +3763,7 @@ fn pointer_upgrade_confirmation_requires_the_explicit_confirm_button() {
     let modal = scene(&state);
     assert!(state.hit_test(&modal.controls, 10., 10.).is_none());
     for target in [Target::CloseDialog, Target::ConfirmUpdate] {
-        let button = modal
-            .controls
-            .iter()
-            .find(|control| control.target == target)
-            .unwrap();
+        let button = modal.require_control(&target);
         let (x, y) = button.rect.center();
         assert_eq!(state.hit_test(&modal.controls, x, y), Some(target.clone()));
         state.pointer = true;
@@ -3926,11 +3835,7 @@ fn shortcut_tiles_keep_apps_options_and_never_launch_or_uninstall_a_platform_app
     assert!(state.activate().is_empty());
     assert_eq!(state.focus, Target::OpenApp);
     assert!(matches!(state.overlay, Some(Overlay::Options { .. })));
-    assert!(
-        !controls(&state)
-            .iter()
-            .any(|c| c.target == Target::Option(2))
-    );
+    assert!(!state.has_control(&Target::Option(2)));
     assert_eq!(state.activate(), vec![Effect::FireWebhook(tile.clone())]);
     assert!(state.overlay.is_none());
 
@@ -4132,11 +4037,7 @@ fn tv_input_row_reads_once_toggles_and_rereads_after_a_failed_change() {
     state.section = crate::state::SYSTEM_SECTION;
     assert_eq!(state.tv_input_due(), Some(Effect::TvInput(None)));
     assert_eq!(state.tv_input_due(), None);
-    assert!(
-        controls(&state)
-            .iter()
-            .any(|c| c.target == Target::Setting(TV_INPUT_ROW))
-    );
+    assert!(state.has_control(&Target::Setting(TV_INPUT_ROW)));
     state.focus = Target::Setting(TV_INPUT_ROW);
     assert_eq!(state.activate(), vec![]);
     assert!(state.tv_input_response(None, Ok(false)).is_empty());
@@ -4165,12 +4066,7 @@ fn hovering_corner_controls_keeps_their_geometry_and_does_not_change_pages() {
     let mut state = ready();
     let tab = |state: &State| {
         let scene = scene(state);
-        let rect = scene
-            .controls
-            .iter()
-            .find(|c| c.target == Target::SettingsMenu)
-            .unwrap()
-            .rect;
+        let rect = scene.require_control(&Target::SettingsMenu).rect;
         let pill = scene.draw.iter().find_map(|draw| match draw {
             Draw::Glass(r, _, color)
                 if (r.x, r.y, r.w, r.h) == (rect.x, rect.y, rect.w, rect.h) =>
@@ -4191,13 +4087,85 @@ fn hovering_corner_controls_keeps_their_geometry_and_does_not_change_pages() {
 }
 
 #[test]
-fn web_access_settings_pair_list_and_remove_devices() {
+fn web_access_remote_respects_tv_only_controls() {
     let mut state = ready();
     state.open(2);
-    state.section = crate::state::SYSTEM_SECTION;
+    state.section = crate::state::CONTROL_CENTER_SECTION;
     state.focus = Target::Setting(crate::state::WEB_ACCESS_SETTING);
+    let rows = controls(&state);
+    let rect = rows.iter().find(|c| c.target == state.focus).unwrap().rect;
+    let (x, y) = (rect.x + rect.w / 2., rect.y + rect.h / 2.);
+    assert_eq!(state.hit_test(&rows, x, y), Some(state.focus.clone()));
+    state.web_tap(&rows, x, y);
+    state.web_key("ok", &rows);
+    assert!(state.subpage.is_none());
+    state.activate();
+    assert!(state.web_private());
+    let rows = controls(&state);
+    state.web_key("ok", &rows);
+    assert!(!state.preferences.web_access);
+    state.web_key("home", &rows);
+    assert!(state.web_private());
+    state.preferences.web_access = true;
+    state.preferences.tv_remote = true;
+    assert!(state.web_private());
+    state.tv_remote = crate::tv_remote::Status::Ready;
+    assert!(!state.web_private());
+    assert_eq!(state.focus, Target::WebAccessPair);
+    state.web_key("ok", &rows);
+    assert!(matches!(state.overlay, Some(Overlay::WebAccessPair)));
+    assert!(state.web_private());
+    state.back();
+    state.back();
+    assert!(!state.web_private());
+    state.web_key("up", &controls(&state));
+    assert_ne!(
+        state.focus,
+        Target::Setting(crate::state::WEB_ACCESS_SETTING)
+    );
+    state.subpage = Some(crate::state::Subpage::Shortcuts);
+    assert!(state.web_private());
+}
+
+#[test]
+fn web_access_settings_pair_first_without_an_empty_devices_label() {
+    use crate::renderer::Draw;
+    let mut state = ready();
+    state.open(2);
+    state.navigate(Direction::Down);
+    state.navigate(Direction::Right);
+    assert_eq!(
+        state.focus,
+        Target::Setting(crate::state::WEB_ACCESS_SETTING)
+    );
     assert!(state.activate().is_empty());
     assert_eq!(state.subpage, Some(crate::state::Subpage::WebAccess));
+    assert_eq!(state.focus, Target::WebAccessPair);
+    let rendered = scene(&state);
+    let rows: Vec<_> = rendered
+        .controls
+        .iter()
+        .filter(|row| row.scrollable)
+        .collect();
+    assert_eq!(
+        rows.iter().map(|row| &row.target).collect::<Vec<_>>(),
+        [
+            &Target::WebAccessPair,
+            &Target::WebAccessToggle,
+            &Target::TvRemoteToggle
+        ]
+    );
+    assert!(
+        rows.windows(2)
+            .all(|pair| pair[0].rect.y + pair[0].rect.h <= pair[1].rect.y)
+    );
+    assert!(!rendered.draw.iter().any(|draw| matches!(draw,
+        Draw::Text(label, ..) if label == "No devices paired yet" || label == "webAccessNoDevices")));
+    state.direction(Direction::Up, &rendered.controls);
+    assert_eq!(state.focus, Target::SettingsMenu);
+    state.direction(Direction::Down, &rendered.controls);
+    assert_eq!(state.focus, Target::WebAccessPair);
+    state.direction(Direction::Down, &rendered.controls);
     assert_eq!(state.focus, Target::WebAccessToggle);
     assert!(!state.preferences.web_access, "web access is opt-in");
     assert_eq!(state.activate(), vec![Effect::Save]);
@@ -4205,9 +4173,33 @@ fn web_access_settings_pair_list_and_remove_devices() {
     assert_eq!(state.activate(), vec![Effect::Save]);
     assert!(!state.preferences.web_access);
 
-    // Asking to pair turns web access on and opens the dialog.
-    state.direction(Direction::Down, &controls(&state));
+    // Whole-TV control is a separate opt-in below web access.
+    state.navigate(Direction::Down);
+    assert_eq!(state.focus, Target::TvRemoteToggle);
+    assert!(!state.preferences.tv_remote, "whole-TV control is opt-in");
+    assert_eq!(state.activate(), vec![Effect::Save]);
+    assert!(state.preferences.tv_remote);
+    assert_eq!(state.activate(), vec![Effect::Save]);
+    assert!(!state.preferences.tv_remote);
+
+    // Down stops at the last row rather than jumping into the sidebar.
+    state.navigate(Direction::Down);
+    assert_eq!(state.focus, Target::TvRemoteToggle);
+    state.navigate(Direction::Up);
+    assert_eq!(state.focus, Target::WebAccessToggle);
+    state.navigate(Direction::Up);
     assert_eq!(state.focus, Target::WebAccessPair);
+}
+
+#[test]
+fn web_access_settings_pair_list_and_remove_devices() {
+    let mut state = ready();
+    state.open(2);
+    state.section = crate::state::CONTROL_CENTER_SECTION;
+    state.focus = Target::Setting(crate::state::WEB_ACCESS_SETTING);
+    state.activate();
+
+    // Asking to pair turns web access on and opens the dialog.
     assert_eq!(state.activate(), vec![Effect::Save]);
     assert!(state.preferences.web_access);
     assert!(matches!(state.overlay, Some(Overlay::WebAccessPair)));
@@ -4216,24 +4208,53 @@ fn web_access_settings_pair_list_and_remove_devices() {
     assert!(state.overlay.is_none());
     assert_eq!(state.focus, Target::WebAccessPair);
 
-    let device: crate::web_access::Device = serde_json::from_value(serde_json::json!({
-        "id": "abc", "name": "iPhone · Safari", "hash": "00", "paired": 0
-    }))
-    .unwrap();
-    state.web_devices = vec![device];
-    state.direction(Direction::Down, &controls(&state));
-    assert_eq!(state.focus, Target::WebAccessDevice("abc".into()));
+    state.update_web_devices(
+        (0..8)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "id": i.to_string(), "name": format!("Phone {i}"), "hash": "00", "paired": 0
+                }))
+                .unwrap()
+            })
+            .collect(),
+    );
+    let rendered = scene(&state);
+    for label in [
+        "Phone 0",
+        state.preferences.language.t("webRemove"),
+        state.preferences.language.t("webRevokeAll"),
+    ] {
+        assert!(rendered.draw.iter().any(|draw| matches!(draw,
+            crate::renderer::Draw::Text(text, ..) if text == label)));
+    }
+    for target in [Target::WebAccessToggle, Target::TvRemoteToggle] {
+        state.navigate(Direction::Down);
+        assert_eq!(state.focus, target);
+    }
+    for i in 0..8 {
+        state.navigate(Direction::Down);
+        assert_eq!(state.focus, Target::WebAccessDevice(i.to_string()));
+    }
     assert!(state.activate().is_empty());
-    assert_eq!(state.forget_web_devices, vec![Some("abc".to_owned())]);
-    assert_eq!(state.web_devices.len(), 1, "wait for durable revocation");
-    state.direction(Direction::Down, &controls(&state));
+    assert_eq!(state.forget_web_devices, vec![Some("7".to_owned())]);
+    assert_eq!(state.web_devices.len(), 8, "wait for durable revocation");
+    state.navigate(Direction::Down);
+    assert_eq!(state.focus, Target::WebAccessRevokeAll);
+    assert!(state.scroll > 0.);
+    for i in (0..8).rev() {
+        state.navigate(Direction::Up);
+        assert_eq!(state.focus, Target::WebAccessDevice(i.to_string()));
+    }
+    for _ in 0..8 {
+        state.navigate(Direction::Down);
+    }
     assert_eq!(state.focus, Target::WebAccessRevokeAll);
     state.activate();
     assert_eq!(state.forget_web_devices.last(), Some(&None));
     state.update_web_devices(vec![]);
     assert_eq!(state.focus, Target::WebAccessPair);
 
-    state.direction(Direction::Left, &controls(&state));
+    state.navigate(Direction::Left);
     assert_eq!(state.subpage, None);
     assert_eq!(
         state.focus,
@@ -4242,18 +4263,58 @@ fn web_access_settings_pair_list_and_remove_devices() {
 }
 
 #[test]
+fn web_control_center_switches_preserve_private_preferences() {
+    let mut state = ready();
+    state.preferences.web_access = true;
+    state.preferences.guest_wifi_ssid = "Private guest network".into();
+    state.preferences.guest_wifi_password = "private-password".into();
+    let mut settings = crate::web_settings::Settings::of(&state.preferences);
+    settings.guest_wifi = true;
+    settings.tv_remote = true;
+    assert_eq!(
+        state.apply_web_settings(settings.clone()),
+        vec![Effect::Save]
+    );
+    assert!(state.preferences.guest_wifi_payload().is_some());
+    assert!(state.preferences.tv_remote);
+    let listing = crate::web_settings::listing(&settings, &Default::default());
+    assert_eq!(listing["settings"]["web_access"], true);
+    assert_eq!(listing["settings"]["guest_wifi"], true);
+    assert_eq!(listing["labels"]["controlCenter"], "Control Center");
+    assert_eq!(listing["labels"]["remote"], "Remote");
+    let body = listing.to_string();
+    for private in [
+        "guest_wifi_ssid",
+        "guest_wifi_password",
+        "private-password",
+        "Private guest network",
+    ] {
+        assert!(!body.contains(private));
+    }
+    // Disabling either switch retains credentials and the separate whole-TV opt-in.
+    settings.web_access = false;
+    settings.guest_wifi = false;
+    assert_eq!(state.apply_web_settings(settings), vec![Effect::Save]);
+    assert!(!state.preferences.web_access);
+    assert!(!state.preferences.guest_wifi);
+    assert!(state.preferences.tv_remote);
+    assert_eq!(state.preferences.guest_wifi_ssid, "Private guest network");
+    assert_eq!(state.preferences.guest_wifi_password, "private-password");
+}
+
+#[test]
 fn web_settings_apply_like_the_same_choices_on_the_tv() {
     let mut state = ready();
     let mut settings = crate::web_settings::Settings::of(&state.preferences);
     assert!(state.apply_web_settings(settings.clone()).is_empty());
-    settings.hour_24 = true;
+    settings.hour_24 = Some(true);
     settings.language = crate::i18n::Language::De;
     settings.wallpaper_cycle = !state.preferences.wallpaper_cycle;
     assert_eq!(
         state.apply_web_settings(settings.clone()),
         vec![Effect::Save]
     );
-    assert!(state.preferences.hour_24);
+    assert_eq!(state.preferences.clock_hour_24, Some(true));
     assert_eq!(state.preferences.language, crate::i18n::Language::De);
     // Turning rotation on starts its timer, as the TV toggle does.
     assert!(state.preferences.wallpaper_changed > 0);
@@ -4568,4 +4629,1732 @@ fn settings_app_cards_draw_shadows_faces_then_logos_like_the_drawer() {
             > 3
     );
     assert!(last_shadow < last_face && last_face < first_logo);
+}
+
+#[test]
+fn the_clock_follows_the_language_until_a_format_is_chosen() {
+    use crate::i18n::Language;
+    let mut state = ready();
+    assert!(!state.hour_24_clock(), "English: 12 hours");
+    state.preferences.language = Language::De;
+    assert!(state.hour_24_clock(), "German: 24 hours");
+    state.preferences.clock_hour_24 = Some(false);
+    assert!(!state.hour_24_clock(), "a chosen format wins");
+    state.preferences.language = Language::En;
+    state.preferences.clock_hour_24 = Some(true);
+    assert!(state.hour_24_clock());
+
+    // Migration from legacy `hour_24` to `clock_hour_24`:
+    // - legacy `true` -> explicit 24h choice (`Some(true)`), legacy key never written back
+    let mut legacy_24: Preferences =
+        serde_json::from_str(r#"{"hour_24": true, "language": "en"}"#).unwrap();
+    legacy_24.sanitize();
+    assert_eq!(legacy_24.clock_hour_24, Some(true));
+    assert!(State::new(legacy_24.clone()).hour_24_clock());
+    let saved_24 = serde_json::to_value(&legacy_24).unwrap();
+    assert_eq!(saved_24.get("clock_hour_24"), Some(&json!(true)));
+    assert!(saved_24.get("hour_24").is_none());
+
+    // - legacy `false` -> treated as unset (`None`) so existing installs follow the TV/language
+    let mut legacy_12: Preferences =
+        serde_json::from_str(r#"{"hour_24": false, "language": "de"}"#).unwrap();
+    legacy_12.sanitize();
+    assert!(legacy_12.clock_hour_24.is_none());
+    let mut migrated = State::new(legacy_12.clone());
+    assert!(migrated.hour_24_clock(), "legacy false follows German 24h");
+    migrated.preferences.language = Language::En;
+    migrated.tv_clock_response(Some(true));
+    assert!(migrated.hour_24_clock(), "legacy false follows TV 24h");
+    let saved_legacy_12 = serde_json::to_value(&legacy_12).unwrap();
+    assert!(saved_legacy_12.get("clock_hour_24").is_none());
+    assert!(saved_legacy_12.get("hour_24").is_none());
+
+    // - new key wins over legacy key in both directions, and legacy key is never written back
+    let mut new_12_over_legacy_24: Preferences =
+        serde_json::from_str(r#"{"hour_24": true, "clock_hour_24": false, "language": "de"}"#)
+            .unwrap();
+    new_12_over_legacy_24.sanitize();
+    assert_eq!(new_12_over_legacy_24.clock_hour_24, Some(false));
+    let mut state_new_12 = State::new(new_12_over_legacy_24.clone());
+    state_new_12.tv_clock_response(Some(true));
+    assert!(!state_new_12.hour_24_clock(), "explicit new 12h beats TV");
+    let saved_new_12 = serde_json::to_value(&new_12_over_legacy_24).unwrap();
+    assert_eq!(saved_new_12.get("clock_hour_24"), Some(&json!(false)));
+    assert!(saved_new_12.get("hour_24").is_none());
+
+    let mut new_24_over_legacy_12: Preferences =
+        serde_json::from_str(r#"{"hour_24": false, "clock_hour_24": true, "language": "en"}"#)
+            .unwrap();
+    new_24_over_legacy_12.sanitize();
+    assert_eq!(new_24_over_legacy_12.clock_hour_24, Some(true));
+    let saved_new_24 = serde_json::to_value(&new_24_over_legacy_12).unwrap();
+    assert_eq!(saved_new_24.get("clock_hour_24"), Some(&json!(true)));
+    assert!(saved_new_24.get("hour_24").is_none());
+
+    // - fresh files omit both keys
+    let mut fresh: Preferences = serde_json::from_str(r#"{"language": "de"}"#).unwrap();
+    fresh.sanitize();
+    assert!(fresh.clock_hour_24.is_none());
+    assert!(State::new(fresh.clone()).hour_24_clock());
+    let saved_fresh = serde_json::to_value(&fresh).unwrap();
+    assert!(saved_fresh.get("clock_hour_24").is_none());
+    assert!(saved_fresh.get("hour_24").is_none());
+}
+
+#[test]
+fn the_clock_follows_the_tv_region_before_the_language() {
+    use crate::i18n::Language;
+    use crate::model::tv_hour_24;
+    let regions = crate::model::TWELVE_HOUR_REGIONS;
+    assert!(
+        regions.windows(2).all(|pair| pair[0] < pair[1]),
+        "sorted for binary_search"
+    );
+    let locales =
+        |fmt: &str, ui: &str| json!({"clock": "locale", "locales": {"FMT": fmt, "UI": ui}});
+    assert_eq!(tv_hour_24(&locales("en-GB", "de-DE")), Some(true));
+    assert_eq!(tv_hour_24(&locales("en-US", "en-US")), Some(false));
+    assert_eq!(tv_hour_24(&locales("en-us", "de-DE")), Some(false));
+    assert_eq!(
+        tv_hour_24(&locales("en-AU", "de-DE")),
+        Some(false),
+        "FMT wins over UI"
+    );
+    assert_eq!(tv_hour_24(&locales("zh-Hans-CN", "zh-Hans-CN")), Some(true));
+    assert_eq!(
+        tv_hour_24(&json!({"locales": {"UI": "en-CA"}})),
+        Some(false)
+    );
+    assert_eq!(
+        tv_hour_24(&json!({"clock": "24", "locales": {"FMT": "en-US"}})),
+        Some(true)
+    );
+    assert_eq!(
+        tv_hour_24(&json!({"clock": "12", "locales": {"FMT": "de-DE"}})),
+        Some(false)
+    );
+    assert_eq!(
+        tv_hour_24(&json!({"locales": {"FMT": "en"}})),
+        None,
+        "no region"
+    );
+    assert_eq!(
+        tv_hour_24(&locales("en", "en-GB")),
+        Some(true),
+        "UI's region when FMT names none"
+    );
+    assert_eq!(
+        tv_hour_24(&locales("en-US-u-ca-gregory", "de-DE")),
+        Some(false),
+        "region before -u- extension"
+    );
+    assert_eq!(
+        tv_hour_24(&locales("ca-ES-valencia", "en-US")),
+        Some(true),
+        "region before variant subtag"
+    );
+    assert_eq!(
+        tv_hour_24(&locales("en-GB.UTF-8", "en-US")),
+        Some(true),
+        "strip codeset suffix"
+    );
+    assert_eq!(
+        tv_hour_24(&json!({"locales": {"FMT": "EN"}})),
+        None,
+        "bare tag without separator has no region"
+    );
+    assert_eq!(
+        tv_hour_24(&locales("zh-Hans-TW", "de-DE")),
+        Some(false),
+        "region after script subtag"
+    );
+    assert_eq!(
+        tv_hour_24(&json!({"locales": {"FMT": "en-u-rg-GB"}})),
+        None,
+        "stop at singleton extension"
+    );
+    assert_eq!(
+        tv_hour_24(&json!({"locales": {"FMT": "es-419"}})),
+        None,
+        "UN M.49 numeric region counts as no region"
+    );
+    assert_eq!(
+        tv_hour_24(&locales("es-419", "es-MX")),
+        Some(false),
+        "UI fallback after UN M.49 numeric region in FMT"
+    );
+    assert_eq!(
+        tv_hour_24(&locales("de_DE@euro", "en-US")),
+        Some(true),
+        "strip modifier suffix"
+    );
+    for region in ["MX", "CO", "CR", "KR", "TW", "EG"] {
+        assert_eq!(
+            tv_hour_24(&locales(&format!("es-{region}"), "de-DE")),
+            Some(false),
+            "{region} uses 12-hour"
+        );
+    }
+    for region in ["GB", "DE", "BR", "JP", "CN", "ZA"] {
+        assert_eq!(
+            tv_hour_24(&locales(&format!("en-{region}"), "en-US")),
+            Some(true),
+            "{region} uses 24-hour"
+        );
+    }
+    assert_eq!(tv_hour_24(&json!({})), None);
+
+    // Real webOS 5.6.2 reply: FMT is en-GB, clock is "locale" -> 24-hour.
+    let webos5_reply = json!({
+        "settings": {
+            "localeInfo": {
+                "locales": {"UI": "de-DE", "TV": "en-GB", "FMT": "en-GB"},
+                "clock": "locale"
+            }
+        },
+        "returnValue": true
+    });
+    let webos5_clock = tv_hour_24(
+        webos5_reply
+            .get("settings")
+            .unwrap()
+            .get("localeInfo")
+            .unwrap(),
+    );
+    assert_eq!(webos5_clock, Some(true));
+
+    // TV value beats the language and is kept runtime-only (never saved to preferences).
+    let mut state = ready();
+    state.preferences = serde_json::from_str(r#"{"language": "en"}"#).unwrap();
+    assert!(!state.hour_24_clock(), "before TV reply, English uses 12h");
+    state.dirty = false;
+    state.tv_clock_response(webos5_clock);
+    assert!(state.dirty);
+    assert!(
+        state.hour_24_clock(),
+        "an English UI on a British TV: 24 hours"
+    );
+    assert!(
+        state.preferences.clock_hour_24.is_none(),
+        "runtime TV value must not be written into preferences"
+    );
+    let saved = serde_json::to_value(&state.preferences).unwrap();
+    assert!(
+        saved.get("clock_hour_24").is_none() && saved.get("hour_24").is_none(),
+        "serialized preferences omit runtime TV value"
+    );
+
+    // German UI with a 12-hour TV: TV value beats the language too.
+    state.preferences.language = Language::De;
+    state.tv_clock_response(tv_hour_24(&locales("en-US", "en-US")));
+    assert!(!state.hour_24_clock(), "TV 12h beats German fallback");
+    assert!(state.preferences.clock_hour_24.is_none());
+
+    // A transient failure (None) preserves the last known TV value.
+    state.dirty = false;
+    state.tv_clock_response(None);
+    assert!(!state.dirty);
+    assert!(!state.hour_24_clock(), "last known TV 12h is preserved");
+
+    // The header uses the TV value while the picker distinguishes Auto from an override.
+    state.preferences.language = Language::En;
+    state.tv_clock_response(Some(true));
+    let home = scene(&state);
+    let expected_24 = Language::En.clock(time::OffsetDateTime::UNIX_EPOCH, true, false);
+    assert!(home.draw.iter().any(|draw| matches!(
+        draw,
+        crate::renderer::Draw::Text(text, ..) if text == &expected_24
+    )));
+    state.open(2);
+    state.focus = Target::Setting(1);
+    state.activate();
+    assert_eq!(state.subpage, Some(crate::state::Subpage::Clock));
+    assert!(scene(&state).draw.iter().any(|draw| matches!(
+        draw,
+        crate::renderer::Draw::Text(text, ..) if text == "Auto"
+    )));
+    state.activate();
+    assert_eq!(state.subpage, Some(crate::state::Subpage::ClockFormat));
+    assert_eq!(state.focus, Target::Choice(0));
+
+    // Choosing 12-hour in Settings stores Some(false) in `clock_hour_24` and beats the TV value.
+    state.navigate(Direction::Down);
+    assert_eq!(state.activate(), vec![Effect::Save]);
+    assert_eq!(state.preferences.clock_hour_24, Some(false));
+    assert!(!state.hour_24_clock(), "chosen 12h beats TV 24h");
+    let saved = serde_json::to_value(&state.preferences).unwrap();
+    assert_eq!(saved.get("clock_hour_24"), Some(&json!(false)));
+    assert!(saved.get("hour_24").is_none());
+
+    state.activate();
+    assert_eq!(state.focus, Target::Choice(1));
+    state.navigate(Direction::Up);
+    assert_eq!(state.activate(), vec![Effect::Save]);
+    assert_eq!(state.preferences.clock_hour_24, None);
+    assert!(state.hour_24_clock());
+
+    // A saved choice beats any TV value without marking dirty.
+    state.preferences.clock_hour_24 = Some(true);
+    state.dirty = false;
+    state.tv_clock_response(Some(false));
+    assert!(state.hour_24_clock(), "chosen 24h beats TV 12h");
+    assert!(!state.dirty);
+}
+
+#[test]
+fn clock_refresh_only_waits_on_first_automatic_read() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let mut refresh = crate::TvClockRefresh::default();
+    assert!(refresh.request(true, false, now));
+    assert!(refresh.pending(now));
+    assert!(!refresh.request(true, false, now));
+    assert!(refresh.request(true, true, now + Duration::from_secs(1)));
+    assert!(
+        !refresh.pending(now + Duration::from_secs(2)),
+        "focus must not extend the deadline"
+    );
+    assert!(!refresh.request(false, true, now));
+    assert!(
+        refresh.request(true, false, now),
+        "returning to Auto refreshes immediately"
+    );
+    assert!(!refresh.pending(now));
+    let mut fast = crate::TvClockRefresh::default();
+    assert!(fast.request(true, false, now));
+    fast.completed();
+    assert!(!fast.pending(now));
+    assert!(fast.request(true, true, now));
+    assert!(!fast.pending(now));
+}
+
+#[test]
+fn header_hides_clock_text_only_while_startup_tv_clock_fallback_is_pending() {
+    use crate::i18n::Language;
+    use crate::renderer::Draw;
+
+    let mut state = ready();
+    state.preferences.language = Language::En;
+    let label_12 = Language::En.clock(time::OffsetDateTime::UNIX_EPOCH, false, false);
+    let label_24 = Language::En.clock(time::OffsetDateTime::UNIX_EPOCH, true, false);
+
+    // Pending async fallback with no saved or TV value: keep pill control, omit clock text.
+    state.set_tv_clock_pending(true);
+    let hidden = scene(&state);
+    assert!(
+        hidden
+            .controls
+            .iter()
+            .any(|c| c.target == Target::SettingsMenu)
+    );
+    assert!(!hidden.draw.iter().any(
+        |draw| matches!(draw, Draw::Text(text, ..) if text == &label_12 || text == &label_24)
+    ));
+
+    // When the TV reply arrives, the clock draws directly in the TV's format (24h).
+    state.set_tv_clock_pending(false);
+    state.tv_clock_response(Some(true));
+    let shown_tv = scene(&state);
+    assert!(
+        shown_tv
+            .draw
+            .iter()
+            .any(|draw| matches!(draw, Draw::Text(text, ..) if text == &label_24))
+    );
+
+    // After timeout with no TV reply, the language fallback draws (12h).
+    let mut timed_out = ready();
+    timed_out.preferences.language = Language::En;
+    timed_out.set_tv_clock_pending(true);
+    timed_out.set_tv_clock_pending(false);
+    let shown_fallback = scene(&timed_out);
+    assert!(
+        shown_fallback
+            .draw
+            .iter()
+            .any(|draw| matches!(draw, Draw::Text(text, ..) if text == &label_12))
+    );
+
+    // An explicit choice always shows the clock even if pending was set.
+    let mut chosen = ready();
+    chosen.preferences.clock_hour_24 = Some(false);
+    chosen.set_tv_clock_pending(true);
+    assert!(!chosen.hide_header_clock());
+    assert!(
+        scene(&chosen)
+            .draw
+            .iter()
+            .any(|draw| matches!(draw, Draw::Text(text, ..) if text == &label_12))
+    );
+}
+
+#[test]
+fn remote_category_starts_with_setup_and_only_shows_a_plain_shortcut_when_running() {
+    use crate::state::{REMOTE_SECTION, REMOTE_SHORTCUT_ROW};
+    let mut state = ready();
+    state.open(2);
+    assert_eq!(state.button_mapper_due(), None);
+    state.pointer_focus(Target::Sidebar(REMOTE_SECTION));
+    assert_eq!(state.button_mapper_due(), Some(Effect::ButtonMapper(false)));
+    assert_eq!(state.button_mapper_due(), None);
+    let loading = scene(&state);
+    assert!(
+        !loading
+            .controls
+            .iter()
+            .any(|control| matches!(control.target, Target::Choice(_)))
+    );
+    assert!(
+        !loading
+            .draw
+            .iter()
+            .any(|draw| matches!(draw, crate::renderer::Draw::Text(t, ..) if t == "…"))
+    );
+    assert!(loading.draw.iter().any(|draw| matches!(draw, crate::renderer::Draw::Glass(rect, ..) if rect.x == 640. && rect.h == 60.)));
+    let job = state.buttons.take(false).unwrap();
+    state.button_reply(job, Ok(json!({"status":{"installed":false}})));
+    assert_eq!(state.focus, Target::Sidebar(REMOTE_SECTION));
+    for language in [crate::i18n::Language::He, crate::i18n::Language::En] {
+        state.preferences.language = language;
+        for key in ["ok", "left", "right"] {
+            state.web_key(key, &controls(&state));
+            assert_eq!(state.focus, Target::Sidebar(REMOTE_SECTION));
+        }
+    }
+    state.navigate(Direction::Right);
+    assert_eq!(state.focus, Target::Choice(1));
+    for direction in [Direction::Up, Direction::Down, Direction::Right] {
+        state.navigate(direction);
+        assert_eq!(state.focus, Target::Choice(1));
+    }
+    let setup = state
+        .buttons
+        .snapshot(state.preferences.language, &state.inventory);
+    assert_eq!(setup["title"], "");
+    assert_eq!(setup["hint"], "");
+    assert_eq!(setup["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(setup["rows"][0]["title"], "Set up mapper");
+    assert_eq!(setup["shortcut"], false);
+    assert!(state.shortcut_due().is_none());
+    assert!(state.web_action("shortcut_home").is_empty());
+    assert!(
+        !controls(&state)
+            .iter()
+            .any(|c| c.target == Target::Setting(REMOTE_SHORTCUT_ROW))
+    );
+    assert_eq!(state.activate(), vec![Effect::ButtonMapper(false)]);
+    let job = state.buttons.take(false).unwrap();
+    assert!(matches!(
+        job.request,
+        magic_mapper_runtime::editor::Request::Install
+    ));
+    state.button_reply(job, Ok(json!({"status":{"installed":true,"active":true}})));
+    assert_eq!(state.focus, Target::Setting(REMOTE_SHORTCUT_ROW));
+    let page = scene(&state);
+    let rect = page.require_control(&state.focus).rect;
+    assert!(!page.draw.iter().any(|draw| matches!(draw,
+        crate::renderer::Draw::TintedImage(path, icon, ..)
+            if path.ends_with("ui-icons/remote-control.lvec")
+                && icon.y >= rect.y && icon.y + icon.h <= rect.y + rect.h
+    )));
+    state.navigate(Direction::Down);
+    assert_eq!(state.focus, Target::Choice(1));
+    state.navigate(Direction::Up);
+    assert_eq!(state.focus, Target::Setting(REMOTE_SHORTCUT_ROW));
+    state.activate();
+    state.back();
+    assert_eq!(state.focus, Target::Setting(REMOTE_SHORTCUT_ROW));
+    assert_eq!(state.button_mapper_due(), None);
+    state.back();
+    assert_eq!(state.focus, Target::Sidebar(REMOTE_SECTION));
+}
+
+#[test]
+fn remote_shortcut_uses_the_same_picker_and_worker_for_tv_and_web() {
+    use crate::state::{REMOTE_SECTION, REMOTE_SHORTCUT_ROW, Subpage};
+    let mut state = ready();
+    assert!(state.shortcut_due().is_none());
+    enter_remote(&mut state);
+    assert_eq!(state.section, REMOTE_SECTION);
+    let job = state.buttons.take(false).unwrap();
+    let active = json!({"status":{"installed":true,"active":true}});
+    state.button_reply(job, Ok(active.clone()));
+    state.web_action("buttons_open");
+    let job = state.web_buttons.take(true).unwrap();
+    state.button_reply(job, Ok(active));
+    let read = Effect::Shortcut("status".into());
+    assert_eq!(
+        state.shortcut_due(),
+        Some(Effect::Shortcut("status".into()))
+    );
+    assert!(state.shortcut_due().is_none());
+    assert!(state.web_action("shortcut_home").is_empty());
+    state.shortcut_response(Ok("red".into()));
+    state.focus = Target::Setting(REMOTE_SHORTCUT_ROW);
+    assert_eq!(state.activate(), vec![read]);
+    assert_eq!(state.subpage, Some(Subpage::RemoteShortcut));
+    assert_eq!(state.focus, Target::Choice(1));
+    assert!(scene(&state).draw.iter().any(|draw| matches!(draw,
+        crate::renderer::Draw::Text(t, ..) if t == state.preferences.language.t("remoteShortcutHelp")
+    )));
+    assert!(state.activate().is_empty());
+    state.shortcut_response(Ok("red".into()));
+    state.navigate(Direction::Down);
+    assert_eq!(state.activate(), vec![Effect::Shortcut("green".into())]);
+    state.shortcut_response(Ok("conflict".into()));
+    assert_eq!(state.shortcut, "conflict");
+    assert_eq!(
+        state.web_action("shortcut_home"),
+        vec![Effect::Shortcut("home".into())]
+    );
+    state.shortcut_response(Ok("home".into()));
+    assert_eq!(
+        state.web_action("shortcut_off"),
+        vec![Effect::Shortcut("off".into())]
+    );
+    state.shortcut_response(Err("offline".into()));
+    assert_eq!(state.shortcut, "unavailable");
+    state.back();
+    assert_eq!(state.focus, Target::Setting(REMOTE_SHORTCUT_ROW));
+}
+
+#[test]
+fn remote_picker_opens_with_right_or_context_click_and_returns_to_row() {
+    use crate::state::{REMOTE_SECTION, REMOTE_SHORTCUT_ROW, Subpage};
+    let mut s = ready();
+    enter_remote(&mut s);
+    assert_eq!(s.section, REMOTE_SECTION);
+    let job = s.buttons.take(false).unwrap();
+    s.button_reply(job, Ok(json!({"status":{"installed":true,"active":true}})));
+    for mouse in [false, true] {
+        s.shortcut_response(Ok("blue".into()));
+        let request = if mouse {
+            s.context_click()
+        } else {
+            s.direction(Direction::Right, &controls(&s))
+        };
+        assert_eq!(request, vec![Effect::Shortcut("status".into())]);
+        assert_eq!(s.subpage, Some(Subpage::RemoteShortcut));
+        assert_eq!(s.focus, Target::Choice(4));
+        s.back();
+        assert_eq!(s.focus, Target::Setting(REMOTE_SHORTCUT_ROW));
+    }
+}
+
+fn enter_remote(s: &mut State) {
+    s.open(2);
+    s.pointer_focus(Target::Sidebar(crate::state::REMOTE_SECTION));
+    s.navigate(Direction::Right);
+    assert_eq!(s.button_mapper_due(), Some(Effect::ButtonMapper(false)));
+}
+
+fn select_mapper_action(s: &mut State) {
+    s.navigate(Direction::Down);
+    assert_eq!(s.focus, Target::Choice(1));
+}
+
+#[test]
+fn mapper_conflict_without_a_script_skips_the_disabled_action() {
+    use magic_mapper_runtime::editor::Request;
+    for (code, expected) in [
+        ("native", "Magic Mapper detected"),
+        ("python", "Magic Mapper (Python) detected"),
+        ("inputhook", "LG Input Hook detected"),
+        ("both", "Magic Mapper (Python) + LG Input Hook detected"),
+        ("live-inputhook", "LG Input Hook · Restart required"),
+        ("live-python", "Magic Mapper (Python) · Restart required"),
+        (
+            "live-both",
+            "Magic Mapper (Python) + LG Input Hook · Restart required",
+        ),
+        ("paused", "Restart required"),
+        ("blocked", "Unknown startup script"),
+    ] {
+        let mut s = ready();
+        enter_remote(&mut s);
+        s.web_action("buttons_open");
+        let reply = json!({"status":{"conflict":code}});
+        let job = s.buttons.take(false).unwrap();
+        s.button_reply(job, Ok(reply.clone()));
+        let job = s.web_buttons.take(true).unwrap();
+        s.button_reply(job, Ok(reply));
+        let menu = s.web_buttons.snapshot(s.preferences.language, &s.inventory);
+        let title = menu["title"].as_str().unwrap();
+        let hint = menu["hint"].as_str().unwrap();
+        let page = scene(&s);
+        let text_y = |prefix: &str| {
+            page.draw
+                .iter()
+                .find_map(|draw| match draw {
+                    crate::renderer::Draw::Text(t, rect, ..) if t.starts_with(prefix) => {
+                        Some(rect.y)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(title, expected);
+        match code {
+            "native" | "python" | "inputhook" | "both" => {
+                assert_eq!(hint, "Please uninstall, then come back and check again");
+            }
+            "blocked" => assert_eq!(hint, "Nothing changed."),
+            _ => assert!(hint.contains("Fully restart")),
+        }
+        assert!(text_y(title) < text_y(hint) && text_y(hint) < text_y("Disable mapper"));
+        assert_eq!(menu["shortcut"], false);
+        assert_eq!(menu["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(menu["rows"][0]["title"], "Disable mapper");
+        assert_eq!(menu["rows"][0]["disabled"], true);
+        assert_eq!(menu["rows"][1]["title"], "Check again");
+        assert!(s.shortcut_due().is_none());
+        assert!(s.web_action("shortcut_home").is_empty());
+        assert!(s.web_action("mapper_pause-both").is_empty());
+        s.navigate(Direction::Up);
+        assert_eq!(s.focus, Target::Choice(1));
+        let revision = &menu["revision"];
+        assert!(
+            s.web_action(&format!("buttons_{revision}_pick_0"))
+                .is_empty()
+        );
+        assert_eq!(
+            s.web_action(&format!("buttons_{revision}_pick_1")),
+            vec![Effect::ButtonMapper(true)]
+        );
+        assert_eq!(s.activate(), vec![Effect::ButtonMapper(false)]);
+        for session in [&mut s.buttons, &mut s.web_buttons] {
+            let job = session.take(false).unwrap();
+            assert!(matches!(job.request, Request::Status));
+            session.complete(job, Ok(json!({"status":{"installed":false}})));
+            let menu = session.snapshot(s.preferences.language, &s.inventory);
+            assert_eq!(menu["hint"], "");
+            assert_eq!(menu["rows"][0]["title"], "Set up mapper");
+            assert!(!session.command(&format!("buttons_{revision}_pick_0")));
+        }
+    }
+}
+
+#[test]
+fn mapper_startup_change_is_bound_to_a_confirmed_revision_on_both_devices() {
+    for code in [
+        "native",
+        "blocked",
+        "python",
+        "inputhook",
+        "both",
+        "live-inputhook",
+        "paused",
+    ] {
+        let mut s = ready();
+        enter_remote(&mut s);
+        s.web_action("buttons_open");
+        let status = json!({"status":{"conflict":code,"startup":{"files":"z-magic-mapper","digest":"test-marker","restore":code=="paused"}}});
+        for job in [
+            s.buttons.take(false).unwrap(),
+            s.web_buttons.take(true).unwrap(),
+        ] {
+            s.button_reply(job, Ok(status.clone()));
+        }
+        assert_eq!(s.focus, Target::Choice(0));
+        let snapshot = |s: &State| s.web_buttons.snapshot(s.preferences.language, &s.inventory);
+        let menu = snapshot(&s);
+        assert_eq!(
+            menu["rows"][0]["title"],
+            if code == "paused" {
+                "Restore at startup"
+            } else {
+                "Disable mapper"
+            }
+        );
+        if matches!(code, "native" | "python" | "inputhook" | "both") {
+            assert!(menu["title"].as_str().unwrap().ends_with(" detected"));
+            assert_eq!(
+                menu["hint"],
+                "Please uninstall, then come back and disable below"
+            );
+            let tv = s.buttons.snapshot(s.preferences.language, &s.inventory);
+            assert_eq!(tv["title"], menu["title"]);
+            assert_eq!(tv["hint"], menu["hint"]);
+        }
+        assert_eq!(menu["rows"][0]["detail"], "z-magic-mapper");
+        assert!(!menu.to_string().contains("test-marker"));
+        s.navigate(Direction::Right);
+        assert!(!s.buttons.nested());
+        s.activate();
+        assert!(s.buttons.nested());
+        assert!(s.buttons.take(false).is_none());
+        s.back();
+        assert!(!s.buttons.nested());
+        s.activate();
+        let pick = format!("buttons_{}_pick_0", menu["revision"]);
+        s.web_action(&pick);
+        assert!(s.web_action(&pick).is_empty());
+        let confirm = snapshot(&s);
+        assert_eq!(
+            confirm["title"],
+            format!(
+                "{} · z-magic-mapper",
+                menu["rows"][0]["title"].as_str().unwrap()
+            )
+        );
+        assert_eq!(confirm["rows"][0]["title"], "Cancel");
+        assert_eq!(confirm["rows"][1]["title"], "Confirm");
+        assert_eq!(
+            confirm["rows"],
+            s.buttons.snapshot(s.preferences.language, &s.inventory)["rows"]
+        );
+        s.navigate(Direction::Down);
+        assert!(s.direction(Direction::Right, &controls(&s)).is_empty());
+        assert!(s.buttons.take(false).is_none());
+        s.activate();
+        s.web_action(&format!("buttons_{}_pick_1", confirm["revision"]));
+        for session in [&mut s.buttons, &mut s.web_buttons] {
+            let job = session.take(false).unwrap();
+            assert_eq!(job.startup.as_deref(), Some("test-marker"));
+            assert!(session.complete(job, Ok(json!({}))));
+            let refresh = session.take(false).unwrap();
+            assert!(refresh.startup.is_none());
+            assert!(matches!(
+                refresh.request,
+                magic_mapper_runtime::editor::Request::Status
+            ));
+        }
+    }
+}
+
+#[test]
+fn mapper_rechecks_after_a_conflict_during_setup_without_replaying_install() {
+    use magic_mapper_runtime::editor::Request;
+    let mut s = ready();
+    enter_remote(&mut s);
+    let job = s.buttons.take(false).unwrap();
+    s.button_reply(job, Ok(json!({"status":{"installed":false}})));
+    s.activate();
+    let job = s.buttons.take(false).unwrap();
+    assert!(matches!(job.request, Request::Install));
+    s.button_reply(job, Err(crate::button_mapper::MAPPER_BLOCKED.into()));
+    let job = s.buttons.take(false).unwrap();
+    assert!(matches!(job.request, Request::Status));
+    s.button_reply(job, Ok(json!({"status":{"conflict":"native"}})));
+    assert!(s.buttons.take(false).is_none());
+    assert_eq!(
+        s.buttons.snapshot(s.preferences.language, &s.inventory)["rows"][1]["title"],
+        "Check again"
+    );
+}
+
+#[test]
+fn mapper_stop_returns_to_setup_and_invalidates_the_other_picker() {
+    let mut s = ready();
+    enter_remote(&mut s);
+    s.web_action("buttons_open");
+    for job in [
+        s.buttons.take(false).unwrap(),
+        s.web_buttons.take(true).unwrap(),
+    ] {
+        s.button_reply(job, Ok(json!({"status":{"installed":true,"active":true}})));
+    }
+    s.activate();
+    assert_eq!(s.subpage, Some(crate::state::Subpage::RemoteShortcut));
+    for i in [1, 2] {
+        let menu = s.web_buttons.snapshot(s.preferences.language, &s.inventory);
+        assert_eq!(
+            s.web_action(&format!("buttons_{}_pick_{i}", menu["revision"])),
+            vec![Effect::ButtonMapper(true)]
+        );
+    }
+    let stop = s.web_buttons.take(true).unwrap();
+    assert!(matches!(
+        stop.request,
+        magic_mapper_runtime::editor::Request::Stop
+    ));
+    s.button_reply(
+        stop,
+        Ok(json!({"status":{"installed":false,"config":{"red":"disabled"}}})),
+    );
+    let menu = s.web_buttons.snapshot(s.preferences.language, &s.inventory);
+    assert_eq!(menu["root"], true);
+    assert_eq!(menu["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(menu["rows"][0]["title"], "Set up mapper");
+    assert!(s.remote_page());
+    assert!(s.shortcut_due().is_none());
+    assert!(s.web_action("shortcut_red").is_empty());
+    assert_eq!(s.button_mapper_due(), Some(Effect::ButtonMapper(false)));
+}
+
+#[test]
+fn rule_labels_distinguish_duplicate_apps_only() {
+    use magic_mapper_runtime::editor::{Op, Row};
+    let mut s = ready();
+    let label = |s: &State, title: &str, op| {
+        crate::button_mapper::row_title(
+            s.preferences.language,
+            &s.inventory,
+            &Row {
+                title: title.into(),
+                detail: String::new(),
+                op,
+            },
+        )
+    };
+    assert_eq!(label(&s, "netflix", Op::EditRule(0)), "Netflix");
+    let mut second = s
+        .inventory
+        .apps
+        .iter()
+        .find(|a| a.id == "netflix")
+        .unwrap()
+        .clone();
+    second.id = "netflix.second".into();
+    s.inventory.apps.push(second);
+    assert_eq!(
+        label(&s, "netflix", Op::EditRule(0)),
+        "1 · Netflix (netflix)"
+    );
+    assert_eq!(
+        label(&s, "Netflix", Op::AddRule("netflix.second".into())),
+        "2 · Netflix (netflix.second)"
+    );
+    s.inventory.apps.reverse();
+    for app in &mut s.inventory.apps {
+        if app.title == "Netflix" {
+            app.title = "Long name ".repeat(20);
+        }
+    }
+    assert!(label(&s, "netflix", Op::EditRule(0)).starts_with("1 · "));
+    assert!(label(&s, "netflix.second", Op::EditRule(1)).starts_with("2 · "));
+}
+
+#[test]
+fn rule_picker_only_lists_visible_apps_in_title_order() {
+    let mut s = ready();
+    s.preferences.hidden.push("netflix".into());
+    for id in [
+        "luma.usb.test".to_owned(),
+        format!("{}demo", crate::model::CUSTOM_TILE_PREFIX),
+    ] {
+        let mut tile = s.inventory.apps[0].clone();
+        tile.id = id;
+        s.inventory.apps.push(tile);
+    }
+    let result = s.rule_apps();
+    let apps = result["apps"].as_array().unwrap();
+    assert_eq!(apps.len(), s.inventory.apps.len() - 3);
+    assert!(apps.iter().all(|a| a["id"] != "netflix"));
+    let names = apps
+        .iter()
+        .map(|a| a["title"].as_str().unwrap().to_lowercase());
+    assert!(names.is_sorted());
+}
+
+#[test]
+fn button_mapper_keeps_tv_and_paired_navigation_separate() {
+    use crate::button_mapper::Preview;
+    let mut s = ready();
+    enter_remote(&mut s);
+    let mut preview = Preview::default();
+    for _ in 0..3 {
+        let job = s.buttons.take(false).unwrap();
+        let reply = if matches!(
+            job.request,
+            magic_mapper_runtime::editor::Request::Discover { target: false }
+        ) {
+            let menu = s.buttons.snapshot(s.preferences.language, &s.inventory);
+            assert_eq!(menu["title"], "Press a button to continue");
+            assert_eq!(menu["hint"], "");
+            assert_eq!(menu["rows"], json!([]));
+            assert_eq!(menu["listening"], true);
+            let waiting = scene(&s);
+            let panel = waiting.modal.expect("key discovery should be modal");
+            assert!(waiting.controls.is_empty());
+            assert!(waiting.draw.iter().any(|draw| matches!(draw, crate::renderer::Draw::RoundedGradient(rect, ..) if rect.x == panel.x && rect.y == panel.y)));
+            assert_eq!(waiting.draw.iter().filter(|draw| matches!(draw, crate::renderer::Draw::Text(t, ..) if t == "Press a button to continue")).count(), 1);
+            Ok(json!({"button":"red","code":398,"source":"bluetooth"}))
+        } else {
+            preview.handle(&job.request)
+        };
+        s.button_reply(job, reply);
+        if s.buttons.model.as_ref().unwrap().panels.is_empty() {
+            if matches!(s.focus, Target::Setting(_)) {
+                select_mapper_action(&mut s);
+            }
+            assert_eq!(s.activate(), vec![Effect::ButtonMapper(false)]);
+        }
+    }
+    assert!(s.web_private());
+    let before = s.focus.clone();
+    s.web_key("down", &controls(&s));
+    assert_eq!(s.focus, before);
+    let tv = s.buttons.snapshot(s.preferences.language, &s.inventory);
+    assert_eq!(tv["root"], false);
+    for (i, (label, detail)) in [
+        ("Basic", "Open apps, play media or remap buttons"),
+        ("Picture & screen", "Brightness, energy saving and HDR"),
+        (
+            "Devices & automation",
+            "Control devices or trigger automations",
+        ),
+        ("Experimental", "HDMI-CEC and Bluetooth"),
+        ("Long press", "Hold for over 1 second"),
+        ("Double press", "Press twice within 0.3 seconds"),
+        ("App rules", "Set different actions per app"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(tv["rows"][i]["title"], label);
+        assert_eq!(tv["rows"][i]["detail"], detail);
+    }
+    assert_eq!(tv["rows"][4]["group"], true);
+    assert_eq!(tv["rows"][5]["group"], false);
+    let controls = controls(&s);
+    let rect = |i| {
+        controls
+            .iter()
+            .find(|c| c.target == Target::Choice(i))
+            .unwrap()
+            .rect
+    };
+    assert_eq!(rect(4).h, 60.);
+    assert_eq!(rect(4).y - rect(3).y, 88.);
+    assert_eq!(rect(5).y - rect(4).y, 72.);
+    assert!(tv["title"].as_str().unwrap().contains("398"));
+    let cs = s.buttons.snapshot(crate::i18n::Language::Cs, &s.inventory);
+    assert_eq!(
+        cs["title"],
+        "TLAČÍTKO 398 · BLUETOOTH · Co má tlačítko dělat?"
+    );
+    assert_eq!(
+        cs["hint"],
+        "Obvyklé označení: Červené. Popisky se liší podle ovladače a regionu."
+    );
+    assert_eq!(cs["rows"][1]["title"], "Obraz a obrazovka");
+    assert_eq!(cs["rows"][2]["title"], "Zařízení a automatizace");
+    assert_eq!(cs["rows"][3]["title"], "Experimentální");
+    for language in crate::i18n::Language::ALL {
+        let menu = s.buttons.snapshot(language, &s.inventory);
+        let title = menu["title"].as_str().unwrap();
+        assert!(title.contains("398") && title.contains(" · BLUETOOTH · "));
+        assert!(title.ends_with(language.t("mapperActionQuestion")));
+        assert_eq!(
+            menu["hint"],
+            language.format(
+                "mapperDetectedLabel",
+                &[("button", language.t("shortcutRed"))]
+            )
+        );
+        for (index, key) in [
+            "mapperBasic",
+            "mapperPicture",
+            "mapperAutomation",
+            "mapperExperimental",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                menu["rows"][index]["title"],
+                language.t(key),
+                "{language:?}"
+            );
+        }
+    }
+    assert_eq!(
+        s.web_action("buttons_open"),
+        vec![Effect::ButtonMapper(true)]
+    );
+    let job = s.web_buttons.take(true).unwrap();
+    let reply = preview.handle(&job.request);
+    s.button_reply(job, reply);
+    let snapshot = s.web_buttons.snapshot(s.preferences.language, &s.inventory);
+    assert_eq!(snapshot["root"], true);
+    assert_eq!(snapshot["rows"][0]["title"], "Map Button");
+    assert_eq!(snapshot["rows"][1]["title"], "Settings");
+    let command = format!("buttons_{}_pick_0", snapshot["revision"]);
+    assert_eq!(s.web_action(&command), vec![Effect::ButtonMapper(true)]);
+    assert!(s.web_buttons.listening());
+    assert!(s.web_action(&command).is_empty());
+    assert_eq!(s.buttons.snapshot(s.preferences.language, &s.inventory), tv);
+    s.back();
+    assert!(s.remote_page());
+    s.back();
+    assert_eq!(s.focus, Target::Sidebar(crate::state::REMOTE_SECTION));
+}
+
+#[test]
+fn button_mapper_discovery_opens_the_pressed_override_without_saving() {
+    use magic_mapper_runtime::editor::Request;
+    let mut s = ready();
+    enter_remote(&mut s);
+    let job = s.buttons.take(false).unwrap();
+    let config =
+        json!({"blue":{"function":"press_button","inputs":{"button":"green"}}, "red":"disabled"});
+    s.button_reply(
+        job,
+        Ok(json!({"status":{"active":true,"installed":true,"config":config}})),
+    );
+    select_mapper_action(&mut s);
+    s.activate();
+    assert!(s.buttons.awaiting_preview_button());
+    let job = s.buttons.take(false).unwrap();
+    assert!(matches!(job.request, Request::Discover { target: false }));
+    s.button_reply(
+        job,
+        Ok(json!({"button":"blue","code":401,"source":"bluetooth"})),
+    );
+    let menu = s.buttons.snapshot(s.preferences.language, &s.inventory);
+    assert!(menu["title"].as_str().unwrap().contains("401"));
+    assert_eq!(menu["rows"][0]["title"], "Single press");
+    assert_eq!(menu["rows"][0]["detail"], "Acts like Green");
+    assert_eq!(s.buttons.model.as_ref().unwrap().status["config"], config);
+    assert!(s.buttons.take(false).is_none());
+}
+
+#[test]
+fn button_mapper_bounds_text_and_hides_webhook_fields() {
+    use crate::button_mapper::{Preview, Session, valid};
+    assert!(valid(&format!("buttons_1_text_{}", "é".repeat(2048))));
+    assert!(!valid(&format!("buttons_1_text_{}", "é".repeat(2049))));
+    for invalid in [
+        "buttons_1_text_\0",
+        "buttons_1_uninstall",
+        "buttons_1_pick_-1",
+        "buttons_1_pick_65536",
+        "buttons_1_reset",
+        "buttons_1_reset_1_extra",
+    ] {
+        assert!(!valid(invalid));
+    }
+    let mut session = Session::default();
+    let mut preview = Preview::default();
+    let language = ready().preferences.language;
+    session.open();
+    for title in [
+        "Set up mapper",
+        "Map Button",
+        "Devices & automation",
+        "Home Assistant",
+    ] {
+        if let Some(job) = session.take(true) {
+            let reply = if matches!(
+                job.request,
+                magic_mapper_runtime::editor::Request::Discover { target: false }
+            ) {
+                Ok(json!({"button":"blue","code":401,"source":"bluetooth"}))
+            } else {
+                preview.handle(&job.request)
+            };
+            session.complete(job, reply);
+        }
+        let menu = session.snapshot(language, &demo_inventory());
+        let index = menu["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|v| v["title"] == title)
+            .unwrap();
+        assert!(session.command(&format!("buttons_{}_pick_{index}", menu["revision"])));
+    }
+    let menu = session.snapshot(language, &demo_inventory());
+    let save = menu["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|row| row["title"] == "Save action")
+        .unwrap();
+    assert!(session.command(&format!("buttons_{}_pick_{save}", menu["revision"])));
+    let menu = session.snapshot(language, &demo_inventory());
+    assert!(
+        menu["rows"][save]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("webhook ID")
+    );
+    assert!(session.command(&format!("buttons_{}_pick_0", menu["revision"])));
+    let field = session.snapshot(language, &demo_inventory());
+    assert!(field["field"].is_object());
+    assert!(session.command(&format!(
+        "buttons_{}_text_http://example.test/api/webhook/private-test-value",
+        field["revision"]
+    )));
+    let menu = session.snapshot(language, &demo_inventory());
+    assert!(menu["field"].is_null());
+    assert!(!menu.to_string().contains("private-test-value"));
+}
+
+#[test]
+fn inactive_mapper_only_offers_to_disable_lumas_own_startup() {
+    use magic_mapper_runtime::editor::Request;
+    for owned in [false, true] {
+        let mut s = ready();
+        let status = json!({"status":{"installed":true,"active":false,"lumaStartup":owned,"config":{"blue":"disabled"}}});
+        enter_remote(&mut s);
+        let job = s.buttons.take(false).unwrap();
+        s.button_reply(job, Ok(status.clone()));
+        let web = &mut s.web_buttons;
+        web.open();
+        let job = web.take(true).unwrap();
+        web.complete(job, Ok(status));
+        let menu = web.snapshot(s.preferences.language, &s.inventory);
+        assert_eq!(menu["shortcut"], false);
+        assert_eq!(menu["rows"][0]["title"], "Start mapper");
+        assert!(!menu.to_string().contains("Settings"));
+        let rows = menu["rows"].as_array().unwrap();
+        assert!(rows.iter().any(|r| r["title"] == "Start mapper"));
+        let disable = rows.iter().position(|r| r["title"] == "Disable mapper");
+        assert_eq!(disable.is_some(), owned);
+        assert_eq!(
+            menu["rows"],
+            s.buttons.snapshot(s.preferences.language, &s.inventory)["rows"]
+        );
+        if let Some(i) = disable {
+            assert!(web.command(&format!("buttons_{}_pick_{i}", menu["revision"])));
+            assert!(matches!(web.take(true).unwrap().request, Request::Stop));
+            s.focus = Target::Choice(i);
+            s.activate();
+            assert!(matches!(
+                s.buttons.take(false).unwrap().request,
+                Request::Stop
+            ));
+        }
+    }
+}
+
+#[test]
+fn button_mapper_settings_use_luma_navigation_on_both_devices() {
+    let mut s = ready();
+    enter_remote(&mut s);
+    let job = s.buttons.take(false).unwrap();
+    s.button_reply(
+        job,
+        Ok(json!({"status":{"installed":true,"active":true,"config":{}}})),
+    );
+    select_mapper_action(&mut s);
+    for d in [Direction::Down, Direction::Right] {
+        s.direction(d, &controls(&s));
+    }
+    let check = |menu: serde_json::Value| {
+        assert_eq!(menu["title"], "");
+        assert_eq!(menu["hint"], "");
+        assert_eq!(menu["message"], "");
+        let rows = menu["rows"].as_array().unwrap();
+        let backup = rows
+            .iter()
+            .position(|row| row["title"] == "Backup and restore")
+            .unwrap();
+        assert_eq!(rows[backup - 1]["title"], "Choose a button by name");
+        assert_eq!(rows[backup - 1]["detail"], "");
+        assert_eq!(rows[backup]["detail"], "");
+        assert_eq!(rows[backup + 1]["title"], "Reset to defaults");
+        assert_eq!(rows[backup + 1]["reset"], true);
+        assert!(!menu.to_string().contains("Mapper running"));
+        assert!(!menu.to_string().to_lowercase().contains("magic mapper"));
+        assert!(
+            !menu["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["title"] == "Done")
+        );
+    };
+    check(s.buttons.snapshot(s.preferences.language, &s.inventory));
+    let cs = s.buttons.snapshot(crate::i18n::Language::Cs, &s.inventory);
+    assert_eq!(cs["rows"][0]["title"], "Ukazatel ovladače Magic Remote");
+    assert_eq!(cs["rows"][1]["title"], "Infračervené ovládání");
+    assert_eq!(cs["rows"][2]["title"], "Zastavit mapování");
+    assert_eq!(cs["rows"][3]["title"], "Zobrazit poslední záznamy");
+    assert_eq!(cs["rows"][4]["title"], "Vybrat tlačítko podle názvu");
+    assert_eq!(cs["rows"][5]["title"], "Záloha a obnovení");
+    for language in crate::i18n::Language::ALL {
+        let menu = s.buttons.snapshot(language, &s.inventory);
+        for (index, key) in [
+            "mapperPointer",
+            "mapperIR",
+            "mapperStop",
+            "mapperLogs",
+            "mapperByName",
+            "mapperBackup",
+            "resetWidgets",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                menu["rows"][index]["title"],
+                language.t(key),
+                "{language:?}"
+            );
+        }
+        assert_eq!(menu["rows"][1]["detail"], language.t("mapperIROff"));
+    }
+    for blocked in [true, false] {
+        assert!(s.direction(Direction::Right, &controls(&s)).is_empty());
+        assert_eq!(s.activate(), vec![Effect::ButtonMapper(false)]);
+        let job = s.buttons.take(false).unwrap();
+        assert!(
+            matches!(&job.request, magic_mapper_runtime::editor::Request::Settings(patch) if patch == &json!({"block_mouse":blocked}))
+        );
+        s.button_reply(job, Ok(json!({"status":{"installed":true,"active":true,"settings":{"block_mouse":blocked},"config":{}}})));
+        let menu = s.buttons.snapshot(s.preferences.language, &s.inventory);
+        check(menu.clone());
+        assert_eq!(
+            menu["rows"][0]["detail"],
+            if blocked { "Off" } else { "On" }
+        );
+        assert_eq!(s.focus, Target::Choice(0));
+    }
+    s.direction(Direction::Left, &controls(&s));
+    assert_eq!(s.focus, Target::Choice(0));
+    assert!(s.buttons.model.as_ref().unwrap().panels.is_empty());
+    let mut preview = crate::button_mapper::Preview::default();
+    let session = &mut s.web_buttons;
+    session.open();
+    let opening = session.snapshot(s.preferences.language, &s.inventory);
+    assert_eq!(opening["message"], "");
+    assert_eq!(opening["hint"], "");
+    assert_eq!(opening["busy"], true);
+    let snapshot = |session: &crate::button_mapper::Session| {
+        session.snapshot(s.preferences.language, &s.inventory)
+    };
+    let complete = |session: &mut crate::button_mapper::Session,
+                    preview: &mut crate::button_mapper::Preview| {
+        let job = session.take(true).unwrap();
+        let reply = preview.handle(&job.request);
+        assert!(session.complete(job, reply));
+    };
+    complete(session, &mut preview);
+    let menu = snapshot(session);
+    assert_eq!(menu["rows"][0]["title"], "Set up mapper");
+    assert!(session.command(&format!("buttons_{}_pick_0", menu["revision"])));
+    complete(session, &mut preview);
+    let menu = snapshot(session);
+    assert_eq!(menu["shortcut"], true);
+    assert_eq!(menu["rows"][1]["title"], "Settings");
+    assert_eq!(menu["rows"][1]["group"], true);
+    assert!(session.command(&format!("buttons_{}_pick_1", menu["revision"])));
+    check(snapshot(session));
+    let menu = snapshot(session);
+    assert_eq!(menu["rows"][0]["detail"], "On");
+    assert!(session.command(&format!("buttons_{}_pick_0", menu["revision"])));
+    complete(session, &mut preview);
+    let menu = snapshot(session);
+    assert_eq!(menu["rows"][0]["detail"], "Off");
+    let pick = |session: &mut crate::button_mapper::Session, title: &str| {
+        let menu = snapshot(session);
+        let index = menu["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|row| row["title"] == title)
+            .unwrap();
+        assert!(session.command(&format!("buttons_{}_pick_{index}", menu["revision"])));
+    };
+    pick(session, "Backup and restore");
+    let menu = snapshot(session);
+    assert_eq!(menu["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(menu["rows"][0]["title"], "Export mappings");
+    pick(session, "Import mappings");
+    complete(session, &mut preview);
+    assert_eq!(snapshot(session)["rows"][1]["detail"], "No backup yet");
+    for (index, title, result) in [
+        (0, "Export mappings", "Saved mappings.json"),
+        (1, "Import mappings", "Mappings imported"),
+        (1, "Import mappings", "Mappings imported"),
+    ] {
+        pick(session, title);
+        complete(session, &mut preview);
+        let menu = snapshot(session);
+        assert_eq!(menu["message"], "");
+        assert_eq!(menu["rows"][index]["detail"], result);
+    }
+    let menu = snapshot(session);
+    assert!(session.command(&format!("buttons_{}_back", menu["revision"])));
+    let menu = snapshot(session);
+    check(menu.clone());
+    assert!(session.command(&format!("buttons_{}_back", menu["revision"])));
+    assert_eq!(snapshot(session)["root"], true);
+}
+
+#[test]
+fn mapper_reset_requires_confirmation_and_keeps_the_backup() {
+    use magic_mapper_runtime::editor::Request;
+    let mut preview = crate::button_mapper::Preview::default();
+    preview.handle(&Request::Install).unwrap();
+    preview
+        .handle(&Request::Configure(
+            json!({"key":"blue","previous":null,"binding":"disabled"}),
+        ))
+        .unwrap();
+    preview
+        .handle(&Request::Settings(
+            json!({"block_mouse":true,"ir_input_enabled":true}),
+        ))
+        .unwrap();
+    preview.handle(&Request::Export).unwrap();
+    let mut s = ready();
+    enter_remote(&mut s);
+    let job = s.buttons.take(false).unwrap();
+    s.button_reply(job, preview.handle(&Request::Status));
+    s.shortcut_response(Ok("red".into()));
+    s.web_action("buttons_open");
+    let job = s.web_buttons.take(true).unwrap();
+    s.button_reply(job, preview.handle(&Request::Status));
+    s.pointer_focus(Target::Choice(0));
+    s.activate();
+    let reset = Target::Choice(6);
+    assert!(s.has_control(&reset));
+    s.pointer_focus(reset.clone());
+    for back in [true, false] {
+        assert!(s.activate().is_empty());
+        assert_eq!(s.focus, Target::CancelDelete);
+        let modal = scene(&s);
+        assert!(modal.modal.is_some());
+        assert_eq!(modal.controls.len(), 2);
+        assert!(modal.draw.iter().any(|draw| matches!(draw,
+            crate::renderer::Draw::Text(t, ..) if t == s.preferences.language.t("mapperResetHint"))));
+        if back {
+            s.back();
+        } else {
+            s.activate();
+        }
+        assert_eq!(s.focus, reset);
+        assert!(s.buttons.take(false).is_none());
+    }
+    s.activate();
+    s.navigate(Direction::Up);
+    assert_eq!(s.focus, Target::ConfirmDelete);
+    assert_eq!(s.activate(), vec![Effect::ButtonMapper(false)]);
+    assert!(s.overlay.is_none());
+    assert_eq!(s.focus, reset);
+    let job = s.buttons.take(false).unwrap();
+    assert!(s.activate().is_empty());
+    assert!(s.buttons.take(false).is_none());
+    let menu = |s: &State| s.buttons.snapshot(s.preferences.language, &s.inventory);
+    assert_eq!(menu(&s)["rows"][6]["detail"], "Please wait");
+    let reply = preview.reset(job.reset.as_ref().unwrap());
+    s.button_reply(job, reply);
+    assert_eq!(s.focus, reset);
+    assert_eq!(menu(&s)["rows"][6]["detail"], "Done");
+    assert_eq!(menu(&s)["rows"][0]["detail"], "On");
+    assert!(s.web_buttons.model.is_none());
+    assert_eq!(s.shortcut, "unknown");
+    let status = &s.buttons.model.as_ref().unwrap().status;
+    assert_eq!(status["settings"]["ir_input_enabled"], false);
+    assert_eq!(status["config"], json!({}));
+    let digest = status["configDigest"].as_str().unwrap().to_owned();
+    s.back();
+    assert_eq!(menu(&s)["rows"].as_array().unwrap().len(), 2);
+    let restored = preview.handle(&Request::Import(digest)).unwrap();
+    assert_eq!(restored["status"]["config"]["blue"], "disabled");
+}
+
+#[test]
+fn paired_mapper_reset_checks_the_revision_and_rejects_changed_settings() {
+    use magic_mapper_runtime::editor::Request;
+    let mut preview = crate::button_mapper::Preview::default();
+    let mut s = ready();
+    let session = &mut s.web_buttons;
+    let snapshot = |session: &crate::button_mapper::Session| {
+        session.snapshot(s.preferences.language, &s.inventory)
+    };
+    session.open();
+    let job = session.take(true).unwrap();
+    session.complete(job, preview.handle(&Request::Install));
+    let root = snapshot(session)["revision"].clone();
+    assert!(!session.command(&format!("buttons_{root}_reset_1")));
+    assert!(session.command(&format!("buttons_{root}_pick_1")));
+    let revision = snapshot(session)["revision"].clone();
+    assert!(!session.command(&format!("buttons_{root}_reset_6")));
+    assert!(!session.command(&format!("buttons_{revision}_reset_5")));
+    assert!(!session.command(&format!("buttons_{revision}_pick_6")));
+    assert!(session.take(true).is_none());
+    let confirm = format!("buttons_{revision}_reset_6");
+    assert!(session.command(&confirm));
+    assert!(!session.command(&confirm));
+    let job = session.take(true).unwrap();
+    // A different controller edited the mapper while the dialog was open.
+    preview
+        .handle(&Request::Settings(json!({"block_mouse":true})))
+        .unwrap();
+    let reply = preview.reset(job.reset.as_ref().unwrap());
+    assert!(session.complete(job, reply));
+    assert_eq!(snapshot(session)["rows"][0]["detail"], "Off");
+    assert_eq!(
+        snapshot(session)["rows"][6]["detail"],
+        s.preferences.language.t("mapperResetChanged")
+    );
+    assert!(!session.command(&confirm));
+    assert!(session.take(true).is_none());
+}
+
+#[test]
+fn existing_mapping_groups_actions_and_keeps_each_press_independent() {
+    use crate::button_mapper::Session;
+    use magic_mapper_runtime::editor::Request;
+    let s = ready();
+    let snapshot = |session: &Session| session.snapshot(s.preferences.language, &s.inventory);
+    let pick = |session: &mut Session, index| {
+        let menu = snapshot(session);
+        assert!(session.command(&format!("buttons_{}_pick_{index}", menu["revision"])));
+    };
+    let open = |binding: serde_json::Value| {
+        let mut session = Session::default();
+        session.open();
+        let job = session.take(true).unwrap();
+        assert!(session.complete(
+            job,
+            Ok(json!({"status":{"installed":true,"active":true,"config":{"red":binding}}}))
+        ));
+        let menu = snapshot(&session);
+        assert_eq!(menu["rows"][0]["title"], "Map Button");
+        assert_eq!(menu["rows"][1]["title"], "Red");
+        assert_eq!(menu["rows"][2]["title"], "Settings");
+        assert_eq!(menu["rows"][1]["group"], false);
+        assert_eq!(menu["rows"][2]["group"], true);
+        pick(&mut session, 1);
+        session
+    };
+    let short = json!({"function":"press_button","inputs":{"button":"green"}});
+    let long = json!({"function":"launch_app","inputs":{"app_id":"netflix","app_title":"Netflix"}});
+    let mut session = open(
+        json!({"short":short,"long":long,"double":{"function":"set_oled_backlight","inputs":{"backlight":50}}}),
+    );
+    let menu = snapshot(&session);
+    assert_eq!(menu["hint"], "");
+    let rows = menu["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    for (i, (title, detail)) in [
+        ("Single press", "Acts like Green"),
+        ("Long press", "Opens Netflix"),
+        ("Double press", "Set OLED light to 50"),
+        ("App rules", ""),
+        ("Restore default action", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(rows[i]["title"], title);
+        assert_eq!(rows[i]["detail"], detail);
+        assert_eq!(rows[i]["group"], i == 3);
+        assert_eq!(rows[i]["press"], i < 3);
+    }
+    pick(&mut session, 4);
+    assert!(
+        snapshot(&session)["title"]
+            .as_str()
+            .unwrap()
+            .contains("SINGLE PRESS")
+    );
+    pick(&mut session, 1);
+    let job = session.take(true).unwrap();
+    let Request::Configure(edit) = job.request else {
+        panic!("expected edit")
+    };
+    assert!(edit["binding"].get("short").is_none());
+    assert_eq!(edit["binding"]["long"], long);
+    assert_eq!(edit["binding"]["double"]["inputs"]["backlight"], 50);
+
+    let mut session = open(short.clone());
+    let menu = snapshot(&session);
+    assert_eq!(menu["rows"][0]["detail"], "Acts like Green");
+    assert_eq!(menu["rows"][1]["detail"], "Not set");
+    assert_eq!(menu["rows"][2]["detail"], "Not set");
+    pick(&mut session, 1);
+    assert!(
+        snapshot(&session)["title"]
+            .as_str()
+            .unwrap()
+            .ends_with("What should it do?")
+    );
+
+    let mut session = open(json!({"long":long}));
+    let menu = snapshot(&session);
+    assert_eq!(menu["rows"][0]["detail"], "Not set");
+    assert_eq!(menu["rows"][1]["detail"], "Opens Netflix");
+    assert_eq!(menu["rows"].as_array().unwrap().len(), 4);
+    assert!(session.command(&format!("buttons_{}_back", menu["revision"])));
+    pick(&mut session, 0);
+    let discover = session.take(true).unwrap();
+    assert!(session.complete(
+        discover,
+        Ok(json!({"button":"red","source":"bluetooth","code":398}))
+    ));
+    let discovered = snapshot(&session);
+    assert_eq!(discovered["hint"], "");
+    assert_eq!(discovered["rows"], menu["rows"]);
+
+    let mut session = open(json!([short, long]));
+    let menu = snapshot(&session);
+    assert_eq!(menu["rows"][0]["detail"], "2 custom actions");
+    pick(&mut session, 0);
+    assert!(
+        snapshot(&session)["title"]
+            .as_str()
+            .unwrap()
+            .contains("Replace custom rule?")
+    );
+    let menu = snapshot(&session);
+    assert_eq!(menu["rows"][1]["detail"], "");
+    assert_eq!(menu["rows"][1]["press"], false);
+    assert!(session.command(&format!("buttons_{}_back", menu["revision"])));
+    pick(&mut session, 3);
+    assert!(
+        snapshot(&session)["title"]
+            .as_str()
+            .unwrap()
+            .ends_with("App rules")
+    );
+}
+
+#[test]
+fn button_mapper_settings_stay_last_when_saved_keys_scroll() {
+    use magic_mapper_runtime::editor::HOME_ROWS;
+    let mut s = ready();
+    enter_remote(&mut s);
+    let job = s.buttons.take(false).unwrap();
+    let config: serde_json::Value = (0..10)
+        .map(|i| (i.to_string(), json!("disabled")))
+        .collect();
+    s.button_reply(
+        job,
+        Ok(json!({"status":{"installed":true,"active":true,"config":config}})),
+    );
+    select_mapper_action(&mut s);
+    for index in 2..12 {
+        s.navigate(Direction::Down);
+        assert_eq!(s.focus, Target::Choice(index));
+    }
+    let visible = |state: &State| {
+        controls(state)
+            .into_iter()
+            .filter_map(|control| match control.target {
+                Target::Choice(i) => Some(i),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let last_page: Vec<_> = std::iter::once(1)
+        .chain(12 - HOME_ROWS..12)
+        .chain([0])
+        .collect();
+    assert_eq!(visible(&s), last_page);
+    let page = scene(&s);
+    let y = |index| page.require_control(&Target::Choice(index)).rect.y;
+    let pitch = y(11) - y(10);
+    assert!((y(last_page[1]) - y(1) - pitch).abs() < 0.01);
+    assert!(y(0) - y(11) > pitch);
+    for _ in 0..2 {
+        s.navigate(Direction::Down);
+        assert_eq!(s.focus, Target::Choice(0));
+        assert_eq!(visible(&s), last_page);
+    }
+    s.navigate(Direction::Up);
+    assert_eq!(s.focus, Target::Choice(11));
+}
+
+#[test]
+fn button_mapper_right_opens_and_left_returns_to_the_same_row() {
+    use magic_mapper_runtime::editor::Request;
+    let mut s = ready();
+    enter_remote(&mut s);
+    let job = s.buttons.take(false).unwrap();
+    s.button_reply(
+        job,
+        Ok(json!({"status":{"installed":true,"active":true,"config":{"red":"disabled"}}})),
+    );
+    select_mapper_action(&mut s);
+    let step = |s: &mut State, d| s.direction(d, &controls(s));
+    step(&mut s, Direction::Down);
+    assert_eq!(s.focus, Target::Choice(2));
+    step(&mut s, Direction::Right);
+    assert_eq!(s.buttons.model.as_ref().unwrap().panels.len(), 1);
+    step(&mut s, Direction::Right);
+    assert_eq!(s.buttons.model.as_ref().unwrap().panels.len(), 2);
+    step(&mut s, Direction::Left);
+    assert_eq!(s.buttons.model.as_ref().unwrap().panels.len(), 1);
+    step(&mut s, Direction::Left);
+    assert_eq!(s.focus, Target::Choice(2));
+    step(&mut s, Direction::Up);
+    assert_eq!(
+        step(&mut s, Direction::Right),
+        vec![Effect::ButtonMapper(false)]
+    );
+    let job = s.buttons.take(false).unwrap();
+    assert!(matches!(job.request, Request::Discover { target: false }));
+    s.button_reply(job, Err("cancelled".into()));
+    step(&mut s, Direction::Left);
+    assert_eq!(s.subpage, None);
+    assert_eq!(s.focus, Target::Sidebar(crate::state::REMOTE_SECTION));
+}
+
+#[test]
+fn button_mapper_arrows_edit_fields_without_triggering_commands() {
+    use crate::button_mapper::{chevron, navigate};
+    use magic_mapper_runtime::editor::{Model, Op, Request};
+    let mut m = Model::launcher();
+    m.complete(
+        Request::Status,
+        Ok(json!({"status":{"installed":true,"active":true,"config":{}}})),
+    );
+    navigate(&mut m, Direction::Right);
+    let req = m.next.take().unwrap();
+    m.complete(
+        req,
+        Ok(json!({"button":"red","code":398,"source":"bluetooth"})),
+    );
+    let language = ready().preferences.language;
+    assert_eq!(
+        crate::button_mapper::row_title(language, &demo_inventory(), &m.rows()[0]),
+        "Basic"
+    );
+    navigate(&mut m, Direction::Right);
+    let (title, hint) = crate::button_mapper::heading(&m, language);
+    assert!(title.ends_with("Basic"));
+    assert_eq!(hint, "Open apps, play media or remap buttons");
+    let german = crate::i18n::Language::De;
+    assert_eq!(
+        crate::button_mapper::heading(&m, german).1,
+        german.t("mapperBasicHelp")
+    );
+    assert!(matches!(&m.rows()[0].op,Op::Choose(id) if id=="disabled"));
+    navigate(&mut m, Direction::Right);
+    assert!(m.next.is_none());
+    m.select(
+        m.rows()
+            .iter()
+            .position(|row| matches!(&row.op, Op::Choose(id) if id == "press_button"))
+            .unwrap(),
+    );
+    navigate(&mut m, Direction::Right);
+    assert!(m.next.is_none() && m.discovery.is_none());
+    m.activate();
+    let target = m.next.take().unwrap();
+    assert!(matches!(target, Request::Discover { target: true }));
+    m.complete(target, Err("cancelled".into()));
+    navigate(&mut m, Direction::Left);
+    m.select(2);
+    navigate(&mut m, Direction::Right);
+    m.select(
+        m.rows()
+            .iter()
+            .position(|row| matches!(row.op, Op::HomeAssistant))
+            .unwrap(),
+    );
+    navigate(&mut m, Direction::Right);
+    assert!(chevron(&m.rows()[0]));
+    navigate(&mut m, Direction::Right);
+    navigate(&mut m, Direction::Right);
+    assert_eq!(m.keyboard.as_ref().unwrap().focus, 1);
+    navigate(&mut m, Direction::Left);
+    assert_eq!(m.keyboard.as_ref().unwrap().focus, 0);
+    m.back();
+    let method = m
+        .rows()
+        .iter()
+        .position(|row| matches!(row.op,Op::Field(f) if f["name"]=="method"))
+        .unwrap();
+    m.select(method);
+    let before = m.rows()[method].detail.clone();
+    navigate(&mut m, Direction::Right);
+    assert_ne!(before, m.rows()[method].detail);
+    navigate(&mut m, Direction::Left);
+    assert_eq!(before, m.rows()[method].detail);
+}
+
+#[test]
+fn hebrew_mirrors_layout_icons_and_remote_but_keeps_the_keyboard_left_to_right() {
+    use crate::{i18n::Language, renderer::Draw};
+    let sidebar = |state: &State| {
+        controls(state)
+            .into_iter()
+            .find(|control| control.target == Target::Sidebar(0))
+            .unwrap()
+            .rect
+    };
+    let mut english = ready();
+    english.open(2);
+    let mut hebrew = ready();
+    hebrew.preferences.language = Language::He;
+    hebrew.open(2);
+    assert!(hebrew.layout_rtl() && !english.layout_rtl());
+    let (ltr, rtl) = (sidebar(&english), sidebar(&hebrew));
+    assert_eq!(rtl.x, 1920. - ltr.x - ltr.w);
+    assert!(ltr.x + ltr.w < 960. && rtl.x > 960.);
+
+    // Start-aligned settings text becomes right-aligned, and chevrons point left.
+    let rendered = scene(&hebrew);
+    let title = Language::He.t("clock");
+    assert!(rendered.draw.iter().any(|draw| matches!(draw,
+        Draw::Text(value, _, style, _, false) if value == title && style.align_right)));
+    assert!(rendered.draw.iter().any(|draw| matches!(draw,
+        Draw::TintedImage(path, ..) if path.ends_with("ui-icons/chevron-left.lvec"))));
+    assert!(!rendered.draw.iter().any(|draw| matches!(draw,
+        Draw::TintedImage(path, ..) if path.ends_with("ui-icons/right.lvec"))));
+
+    // The content sits left of the sidebar, so Left moves into it and Right back out.
+    hebrew.focus = Target::Sidebar(0);
+    hebrew.direction(Direction::Right, &controls(&hebrew));
+    assert_eq!(hebrew.focus, Target::Sidebar(0));
+    hebrew.direction(Direction::Left, &controls(&hebrew));
+    assert!(matches!(hebrew.focus, Target::Setting(_)));
+    hebrew.direction(Direction::Right, &controls(&hebrew));
+    assert_eq!(hebrew.focus, Target::Sidebar(0));
+
+    // The Latin on-screen keyboard keeps its layout and remote directions.
+    for state in [&mut english, &mut hebrew] {
+        state.overlay = Some(Overlay::Keyboard);
+        state.focus = Target::Key(0);
+    }
+    let keys = |state: &State| -> Vec<_> {
+        controls(state)
+            .into_iter()
+            .filter(|control| matches!(control.target, Target::Key(_)))
+            .map(|control| (control.target, control.rect.x, control.rect.y))
+            .collect()
+    };
+    assert!(!keys(&english).is_empty());
+    assert_eq!(keys(&english), keys(&hebrew));
+    english.direction(Direction::Right, &controls(&english));
+    hebrew.direction(Direction::Right, &controls(&hebrew));
+    assert_eq!(english.focus, hebrew.focus);
+    // The page behind the keyboard stays mirrored.
+    assert!(hebrew.layout_rtl());
+    let behind = scene(&hebrew);
+    assert!(behind.draw.iter().any(|draw| matches!(draw,
+        Draw::TintedImage(path, ..) if path.ends_with("ui-icons/chevron-left.lvec"))));
+}
+
+#[test]
+fn hebrew_weather_widget_keeps_its_icon_beside_the_text() {
+    use crate::{i18n::Language, renderer::Draw};
+    for language in [Language::En, Language::He] {
+        let mut state = ready();
+        state.preferences.language = language;
+        let rendered = scene(&state);
+        let icon = rendered
+            .draw
+            .iter()
+            .find_map(|draw| match draw {
+                Draw::TintedImage(path, rect, ..) | Draw::Image(path, rect, ..)
+                    if path.contains("weather") =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let label = language.t("setWeatherLocation");
+        let text = rendered.draw.iter().find_map(|draw| match draw {
+            Draw::Text(value, rect, style, ..) if value == label => Some((*rect, *style)),
+            _ => None,
+        });
+        if language.is_rtl() {
+            assert!(icon.x > 960., "Hebrew weather icon sits on the right");
+            if let Some((rect, style)) = text {
+                assert!(style.align_right && rect.x + rect.w <= icon.x + icon.w + 1.);
+            }
+        } else {
+            assert!(icon.x < 960.);
+        }
+    }
 }

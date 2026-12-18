@@ -1,4 +1,4 @@
-/* Luma's TV look: the wallpaper behind dark glass, light pills for the active choice. */
+/* A quiet, solid dark companion UI. TV wallpapers appear only in previews and the gallery. */
 @font-face {
   font-family: 'Inter';
   font-style: normal;
@@ -11,13 +11,13 @@
   --ink: #f5f6f7;
   --ink-soft: rgba(238, 238, 238, 0.73);
   --ink-faint: rgba(238, 238, 238, 0.5);
-  --glass: rgba(32, 32, 32, 0.52);
-  --glass-strong: rgba(28, 30, 32, 0.72);
+  --glass: #191c20;
+  --glass-strong: #22262b;
   --hairline: rgba(255, 255, 255, 0.09);
   --focus: #e5ebf0;
   --focus-ink: #2c2c2c;
   --danger: #ffb4a8;
-  --radius: 20px;
+  --radius: 14px;
   font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   font-feature-settings: 'cv11', 'ss01';
   color: var(--ink);
@@ -28,9 +28,26 @@
 * {
   box-sizing: border-box;
 }
+html {
+  /* Keep the same content origin on short and long settings categories and modal open. */
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 body {
   min-height: 100vh;
   margin: 0;
+  /* Wide settings content must not cause sideways scrolling. */
+  overflow-x: clip;
 }
 [hidden] {
   display: none !important;
@@ -42,24 +59,8 @@ select {
   color: inherit;
 }
 
-.backdrop {
-  position: fixed;
-  inset: -60px;
-  z-index: -1;
-  background: #1a1d20 center / cover no-repeat;
-  filter: blur(36px) saturate(1.25);
-  transform: scale(1.08);
-  transition: background-image 0.6s;
-}
-.backdrop::after {
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(180deg, rgba(8, 11, 18, 0.35), rgba(8, 11, 18, 0.72) 60%);
-  content: '';
-}
-
 .shell {
-  width: min(1180px, 100%);
+  width: min(1360px, 100%);
   margin: 0 auto;
   padding: max(18px, env(safe-area-inset-top)) 16px max(28px, env(safe-area-inset-bottom));
 }
@@ -84,20 +85,34 @@ select {
   height: 30px;
 }
 .status {
-  margin: 0;
-  padding: 7px 14px;
+  position: fixed;
+  z-index: 60;
+  left: 50%;
+  bottom: max(16px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  max-width: calc(100% - 32px);
+  padding: 10px 16px;
+  border: 1px solid var(--hairline);
   border-radius: 999px;
-  background: var(--glass);
-  color: var(--ink-soft);
-  font-size: 13px;
-  font-weight: 500;
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
+  background: #24292f;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.2);
+  pointer-events: none;
+  margin: 0;
+  color: var(--ink-faint);
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: center;
   opacity: 0;
   transition: opacity 0.25s;
 }
 .status:not(:empty) {
   opacity: 1;
+}
+.status:empty {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
 }
 .status.error {
   color: var(--danger);
@@ -107,8 +122,6 @@ select {
   border: 1px solid var(--hairline);
   border-radius: var(--radius);
   background: var(--glass);
-  backdrop-filter: blur(30px) saturate(1.4);
-  -webkit-backdrop-filter: blur(30px) saturate(1.4);
 }
 .muted {
   color: var(--ink-soft);
@@ -162,69 +175,819 @@ select {
   opacity: 0.6;
 }
 
-/* Layout: one column, as wide as a comfortable settings list. */
+/* One header action switches between the focused Remote and Settings views. */
+.header-actions {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 16px;
+}
+#view-toggle {
+  display: grid;
+  place-items: center;
+  min-width: 0;
+  min-height: 44px;
+}
+/* Size the toggle to the longer translation in either view. */
+#view-toggle span {
+  grid-area: 1 / 1;
+  overflow-wrap: anywhere;
+}
+#view-toggle[aria-pressed='true'] #show-remote,
+#view-toggle[aria-pressed='false'] #show-settings {
+  visibility: hidden;
+}
+.panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 24px;
+  width: 100%;
+}
+.panel > * {
+  min-width: 0;
+}
+.settings-navigation {
+  display: grid;
+  gap: 16px;
+}
+#category-select {
+  background: var(--glass);
+}
+.category-picker {
+  width: 100%;
+}
 .layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 18px;
-  max-width: 760px;
-  margin: 0 auto;
 }
 .layout > * {
   min-width: 0;
 }
-
-/* Tabs mirror the TV's settings sidebar. */
-.tabs {
-  display: flex;
-  gap: 6px;
-  overflow-x: auto;
-  margin-bottom: 18px;
-  padding: 5px;
-  border: 1px solid var(--hairline);
-  border-radius: 999px;
-  background: var(--glass);
-  backdrop-filter: blur(30px);
-  -webkit-backdrop-filter: blur(30px);
-  scrollbar-width: none;
-}
-.tabs::-webkit-scrollbar {
-  display: none;
-}
-/* When the labels do not fit one row (a phone, or long words in some languages), the bar
-   splits into two even rows so every tab stays in sight. */
-.tabs.two-rows {
+.stage {
+  width: 100%;
+  grid-template-columns: minmax(0, 1fr);
   display: grid;
-  grid-template-columns: repeat(var(--tab-columns, 3), minmax(0, 1fr));
-  gap: 4px;
-  border-radius: 24px;
+  align-items: start;
+  gap: 24px;
 }
-.tabs.two-rows button {
-  min-height: 38px;
-  padding: 0 6px;
+@media (min-width: 900px) {
+  .panel {
+    grid-template-columns: 220px minmax(0, 1fr);
+    gap: 40px;
+  }
+  .settings-navigation {
+    position: sticky;
+    top: 20px;
+  }
+  .settings-navigation .category-picker {
+    display: none;
+  }
+}
+.preview {
+  margin: 0;
+}
+.pip {
+  position: fixed;
+  z-index: 35;
+  width: min(300px, var(--pip-limit, calc(100vw - 16px)));
+  margin: 0;
+  padding: 4px;
+  border: 1px solid var(--hairline);
+  border-radius: 19px;
+  background: var(--glass);
+  box-shadow: 0 18px 64px rgba(0, 0, 0, 0.45);
+}
+.pip.expanded {
+  width: min(560px, var(--pip-limit, calc(100vw - 16px)));
+}
+.pip.dragging {
+  box-shadow:
+    0 24px 80px rgba(0, 0, 0, 0.6),
+    0 0 0 1px rgba(255, 255, 255, 0.25);
+}
+.pip-source {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+.pip-bar {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  grid-auto-columns: 36px;
+  gap: 2px;
+  border-radius: 14px;
+}
+.pip-bar button {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 12px;
+  background: none;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+.pip-bar button:hover,
+.pip-bar button:focus-visible {
+  background: rgba(255, 255, 255, 0.1);
+}
+.pip-bar .pip-handle {
+  justify-content: flex-start;
+  gap: 6px;
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+}
+.pip-handle span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-size: 11px;
+}
+.pip-bar svg {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.pip .screen {
+  border: 0;
+  border-radius: 13px;
+}
+@media (max-width: 899px) {
+  .pip {
+    width: min(224px, var(--pip-limit, calc(100vw - 16px)));
+  }
+}
+.screen {
+  position: relative;
+  overflow: hidden;
+  aspect-ratio: 16 / 9;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  background: #0b0d10;
+}
+.screen img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 0.35s;
+}
+.screen img.ready {
+  opacity: 1;
+}
+.screen.stale img {
+  opacity: 0.45;
+  filter: grayscale(0.6);
+}
+.preview-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  margin: 0;
+  place-items: center;
+  color: var(--ink-faint);
+  font-size: 14px;
+}
+.reconnect-button {
+  min-width: 0;
+  min-height: 44px;
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  color: var(--ink-soft);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  text-align: right;
+  cursor: pointer;
+}
+
+/* A handheld control, not a settings dashboard. Secondary actions live in dialogs. */
+.remote {
+  display: grid;
+  justify-items: center;
+  gap: clamp(18px, 3.5vh, 36px);
+  width: min(340px, 100%);
+  justify-self: center;
+  padding: 20px 16px;
+  border: 1px solid var(--hairline);
+  border-radius: 36px;
+  background: var(--glass);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.04),
+    0 16px 48px rgba(0, 0, 0, 0.18);
+}
+.remote-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+.input-dropdown {
+  position: relative;
+}
+.input-menu {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 8px);
+  width: min(240px, calc(100vw - 24px));
+  padding: 6px;
+  border: 1px solid var(--hairline);
+  border-radius: 14px;
+  background: #282d33;
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+}
+.input-menu button {
+  display: block;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--ink);
+  font-size: 14px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.input-menu button:hover,
+.input-menu button:focus-visible {
+  background: #3b424b;
+}
+.remote-tool {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 7px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 10px;
+  border: 0;
+  border-radius: 18px;
+  color: var(--ink-soft);
+  background: var(--glass-strong);
+  cursor: pointer;
+}
+.remote-tool[aria-expanded='true'] {
+  background: var(--focus);
+  color: var(--focus-ink);
+}
+.remote svg,
+.remote-dialog svg {
+  width: 21px;
+  height: 21px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.power-tool {
+  color: var(--danger);
+}
+.remote button {
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.remote button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.remote button:focus-visible,
+.remote-dialog button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 3px;
+}
+.dpad {
+  direction: ltr;
+  display: grid;
+  --center-key: calc(var(--pad-key, 56px) * 1.3);
+  grid-template:
+    var(--pad-key, 56px) var(--center-key) var(--pad-key, 56px) /
+    var(--pad-key, 56px) var(--center-key) var(--pad-key, 56px);
+  gap: 5px;
+  padding: 8px;
+  margin: 4px 0;
+  border: 1px solid var(--hairline);
+  border-radius: 50%;
+  overflow: hidden;
+  background: #121518;
+}
+.dpad button {
+  position: relative;
+  display: grid;
+  grid-area: 1 / 1 / 4 / 4;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: #2c3239;
+  color: var(--ink);
+  cursor: pointer;
+}
+.dpad .dpad-chevron {
+  position: absolute;
+  width: 22px;
+  height: 22px;
+}
+.dpad button:focus-visible {
+  outline: none;
+  background: #414b56;
+  box-shadow: inset 0 0 0 2px var(--focus);
+}
+.dpad button:active:not(:disabled),
+.remote-side button:active:not(:disabled),
+.remote-tool:active:not(:disabled) {
+  background: var(--focus);
+  color: var(--focus-ink);
+}
+.dpad-up {
+  clip-path: polygon(2% 0, 98% 0, 50% 48%);
+}
+.dpad-left {
+  clip-path: polygon(0 98%, 0 2%, 48% 50%);
+}
+.dpad .dpad-ok {
+  grid-area: 2 / 2;
+  z-index: 1;
+  border-radius: 50% !important;
+  border: 1px solid #414851;
+  background: #161a1f;
+  box-shadow: 0 0 0 5px #121518;
+}
+.dpad .dpad-ok:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.dpad-right {
+  clip-path: polygon(100% 2%, 100% 98%, 52% 50%);
+}
+.dpad-down {
+  clip-path: polygon(98% 100%, 2% 100%, 50% 52%);
+}
+.dpad-up .dpad-chevron {
+  top: 14%;
+  left: 50%;
+  transform: translateX(-50%) rotate(90deg);
+}
+.dpad-left .dpad-chevron {
+  top: 50%;
+  left: 14%;
+  transform: translateY(-50%);
+}
+.dpad-right .dpad-chevron {
+  top: 50%;
+  right: 14%;
+  transform: translateY(-50%) rotate(180deg);
+}
+.dpad-down .dpad-chevron {
+  bottom: 14%;
+  left: 50%;
+  transform: translateX(-50%) rotate(-90deg);
+}
+.dpad button:disabled,
+.remote-side button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.remote-side {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  width: 100%;
+}
+.remote-side .pill-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 44px;
+  padding: 8px;
+  border: 0;
+  border-radius: 18px;
+  background: var(--glass-strong);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.remote-side svg {
+  display: block;
+  flex: none;
+}
+.remote .playback-icon {
+  width: 24px;
+  height: 24px;
+  fill: currentColor;
+  stroke: none;
+}
+.tv-keys {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+.remote .round {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--glass-strong);
+  color: var(--ink);
+  font-size: 18px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.remote .round:active {
+  background: var(--focus);
+  color: var(--focus-ink);
+}
+.tv-text {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  margin-top: 20px;
+}
+.tv-audio {
+  display: grid;
+  width: 100%;
+  gap: 8px;
+}
+.audio-buttons {
+  display: flex;
+  align-items: center;
+  justify-content: space-around;
+}
+.remote-functions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 100%;
+  gap: 10px;
+}
+.remote-functions .remote-tool {
+  min-height: 44px;
+}
+.remote-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  width: 100%;
+}
+.remote-actions .round {
+  justify-self: center;
+}
+/* Wide Remote shares the header edges with Settings. Keep the handset still
+   when closing the preview, even if a floating PiP previously had a position. */
+#preview-caption {
+  display: none;
+}
+.stage.docked {
+  --handset: clamp(292px, 24vw, 344px);
+  grid-template-columns: var(--handset) minmax(0, 1fr);
+  gap: clamp(24px, 3.6vw, 52px);
+  min-height: calc(100dvh - 108px);
+  align-content: center;
+  align-items: center;
+}
+.docked .remote {
+  --pad-key: clamp(42px, min(8.5dvh, 5.5vw), 76px);
+  --key-size: clamp(44px, 6dvh, 56px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: clamp(3px, 5dvh - 24px, 6px);
+  width: 100%;
+  min-height: min(780px, 100dvh - 128px);
+  padding: clamp(10px, 5dvh - 20px, 28px) clamp(16px, 1.5vw, 22px);
+}
+.docked .remote:has(.tv-audio[hidden]) {
+  min-height: min(610px, 100dvh - 128px);
+}
+.docked .remote-actions:has(.tv-keys[hidden]) {
+  grid-template-columns: 1fr;
+}
+.docked .remote-tool,
+.docked .remote-side .pill-button {
+  min-width: var(--key-size);
+  min-height: var(--key-size);
+}
+.docked .round {
+  width: var(--key-size);
+  height: var(--key-size);
+  font-size: 22px;
+}
+.docked .tv-audio {
+  gap: clamp(8px, 1.8dvh, 18px);
+}
+.docked .dpad {
+  margin: 0;
+}
+.docked .dpad .dpad-chevron {
+  width: 26px;
+  height: 26px;
+}
+.docked .pip,
+#preview-resume {
+  position: static;
+  z-index: auto;
+  width: min(100%, (100dvh - 174px) * 16 / 9);
+  justify-self: center;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+.docked .pip-bar {
+  align-items: center;
+  grid-auto-columns: 40px;
+  margin-bottom: 10px;
+}
+.docked #pip-handle,
+.docked #pip-size {
+  display: none;
+}
+.docked #preview-caption {
+  display: block;
+  padding-left: 6px;
+  color: var(--ink-soft);
+  font-size: 15px;
+  font-weight: 550;
+}
+.docked .pip-button {
+  min-height: 40px;
+  border-radius: 50%;
+  background: var(--glass-strong);
+}
+.docked .screen,
+#preview-resume {
+  border-radius: 20px;
+  outline: 1px solid var(--hairline);
+  outline-offset: -1px;
+  box-shadow: 0 18px 54px rgba(0, 0, 0, 0.28);
+}
+#preview-resume {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  aspect-ratio: 16 / 9;
+  margin-top: 50px;
+  color: var(--ink-soft);
+  background: var(--glass);
+  cursor: pointer;
+}
+#preview-resume svg {
+  width: 24px;
+  height: 24px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-width: 1.6;
+}
+#preview-resume:focus-visible {
+  outline: 2px solid var(--focus);
+}
+@media (hover: hover) {
+  #preview-resume:hover,
+  .docked .remote button:enabled:not(:active, [aria-expanded='true']):hover {
+    background: #353c44;
+  }
+}
+@media (max-width: 899px), (orientation: landscape) and (max-height: 540px) {
+  body.remote-view {
+    min-height: 0;
+  }
+  .shell {
+    padding: max(8px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+      max(8px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  }
+  .top {
+    margin-bottom: 8px;
+  }
+  /* Let the actual header and safe areas consume their share of the visible viewport. */
+  .remote-view .shell {
+    display: grid;
+    grid-template-rows: auto 1fr;
+    height: 100dvh;
+  }
+  .remote-view .stage {
+    align-items: stretch;
+  }
+  .remote-view .remote {
+    --pad-key: clamp(44px, 8.5svh, 72px);
+    width: 100%;
+    align-content: center;
+    gap: clamp(6px, 8svh - 30px, 32px);
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+  }
+  .remote-view .remote-top {
+    padding: 0 8px;
+  }
+}
+@media (max-width: 899px) and (max-height: 760px) {
+  .remote-view .dpad {
+    gap: 4px;
+    margin: 0;
+  }
+}
+@media (max-width: 899px) and (orientation: portrait) {
+  /* Share spare height between controls instead of centering the whole stack. */
+  .remote-view .remote {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .remote-view .remote > * {
+    flex: none;
+  }
+  .remote-view .remote-top,
+  .remote-view .remote-actions {
+    margin-top: auto;
+  }
+  .remote-view .remote-actions,
+  .remote-view .tv-audio,
+  .remote-view .dpad,
+  .remote-view .remote-side {
+    margin-bottom: auto;
+  }
+  .remote-view .tv-audio {
+    gap: clamp(8px, 3svh - 8px, 18px);
+  }
+}
+@media (orientation: landscape) and (max-height: 540px) and (min-width: 448px) {
+  .remote-view .remote {
+    max-width: 760px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: repeat(4, auto);
+    column-gap: 24px;
+    row-gap: clamp(4px, 10svh - 28px, 20px);
+    align-items: center;
+  }
+  .remote-view .dpad {
+    grid-area: 1 / 2 / 5 / 3;
+    --pad-key: clamp(44px, min(14svh, 11vw), 64px);
+  }
+}
+/* Move navigation under the pad when browser bars leave very little height. */
+@media (orientation: landscape) and (max-height: 310px) and (min-width: 448px) {
+  .remote-view .remote {
+    column-gap: 12px;
+  }
+  .remote-view .dpad {
+    grid-area: 1 / 2 / 4 / 3;
+    --pad-key: 44px;
+    padding: 0;
+    gap: 2px;
+    margin: 0;
+  }
+  .remote-view .remote-side {
+    grid-area: 4 / 2;
+  }
+  .remote-view .tv-audio {
+    grid-area: 3 / 1 / 5 / 2;
+  }
+}
+/* Volume: the TV's own level, set by dragging. */
+.tv-volume {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 3ch;
+  align-items: center;
+  gap: 10px;
+  min-height: 28px;
+  margin: 0 10px;
+}
+.volume {
+  width: 100%;
+  height: 28px;
+  margin: 0;
+  background: none;
+  -webkit-appearance: none;
+  appearance: none;
+  cursor: pointer;
+}
+.volume::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 3px;
+  background: linear-gradient(
+    90deg,
+    var(--focus) var(--fill, 0%),
+    rgba(255, 255, 255, 0.16) var(--fill, 0%)
+  );
+}
+.volume::-moz-range-track {
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.16);
+}
+.volume::-moz-range-progress {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--focus);
+}
+.volume::-webkit-slider-thumb {
+  width: 22px;
+  height: 22px;
+  margin-top: -8px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--focus);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+  -webkit-appearance: none;
+  appearance: none;
+}
+.volume::-moz-range-thumb {
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--focus);
+}
+.volume-value {
+  color: var(--ink);
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  text-align: right;
+}
+/* Sleep timer. */
+.tv-sleep {
+  display: grid;
+  gap: 8px;
+  margin-top: 4px;
+}
+.tv-sleep .muted {
+  font-size: 13px;
+  font-weight: 600;
+}
+.tv-sleep .hint:empty {
+  display: none;
+}
+.screen.tappable img {
+  cursor: pointer;
+}
+
+/* TV-like sidebar on large screens, a native category select on small screens. */
+.tabs {
+  display: none;
+  flex-direction: column;
+  gap: 6px;
+}
+@media (min-width: 900px) {
+  .tabs {
+    display: flex;
+  }
 }
 .tabs button {
-  flex: 1 1 auto;
-  min-height: 40px;
-  padding: 0 clamp(4px, 1.6vw, 16px);
+  min-height: 48px;
+  padding: 12px 18px;
   border: 0;
-  border-radius: 999px;
+  border-radius: 24px;
   background: none;
   color: var(--ink-soft);
   font-size: 14px;
   font-weight: 550;
-  white-space: nowrap;
+  text-align: left;
+  overflow-wrap: anywhere;
   cursor: pointer;
   transition:
     background 0.2s,
     color 0.2s;
 }
-.tabs button[aria-selected='true'] {
-  background: var(--focus);
-  color: var(--focus-ink);
+.tabs button[aria-current='page'] {
+  background: #30363e;
+  color: var(--ink);
 }
 
 /* Groups and rows, sized like the TV's settings rows. */
@@ -252,8 +1015,6 @@ select {
   border: 1px solid var(--hairline);
   border-radius: var(--radius);
   background: var(--glass);
-  backdrop-filter: blur(30px) saturate(1.4);
-  -webkit-backdrop-filter: blur(30px) saturate(1.4);
 }
 .row.inline {
   grid-template-columns: minmax(0, 1fr) auto;
@@ -294,7 +1055,7 @@ select {
   justify-self: end;
 }
 
-/* Choices: light pill for the selected option, like a focused row on the TV. */
+/* Quick sleep-timer presets in the remote view. Settings use native selects. */
 .segments {
   display: flex;
   gap: 6px;
@@ -328,43 +1089,65 @@ select {
     color 0.2s;
 }
 .segments input:checked + span {
-  background: var(--focus);
-  color: var(--focus-ink);
+  background: #353b43;
+  color: var(--ink);
 }
 .segments input:focus-visible + span {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
 
-/* A whole row opens the native picker; the value sits right, like on the TV. */
+/* Visible native select elements keep configuration choices compact and predictable. */
 .picker {
-  grid-template-columns: minmax(0, 1fr) auto;
-  cursor: pointer;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
 }
-.picker {
-  grid-template-columns: auto minmax(0, 1fr) auto;
+@media (min-width: 900px) {
+  .picker {
+    grid-template-columns: minmax(0, 1fr) minmax(0, min(48%, 220px));
+  }
 }
-.picker .value {
+.select-control {
+  position: relative;
+  display: grid;
   min-width: 0;
-  overflow: hidden;
-  color: var(--ink-soft);
-  font-size: 15px;
-  text-align: right;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
-.picker::after {
-  color: var(--ink-faint);
-  content: '›';
-  font-size: 22px;
-  line-height: 1;
-}
-.picker select {
+.select-control::after {
   position: absolute;
-  inset: 0;
+  top: 50%;
+  right: 16px;
+  width: 7px;
+  height: 7px;
+  border-right: 1.5px solid var(--ink-soft);
+  border-bottom: 1.5px solid var(--ink-soft);
+  content: '';
+  pointer-events: none;
+  transform: translateY(-70%) rotate(45deg);
+}
+.select-control select {
+  min-width: 0;
   width: 100%;
-  opacity: 0;
+  min-height: 44px;
+  padding: 10px 38px 10px 16px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: #101214;
+  color: var(--ink);
+  font-size: 16px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
   cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.select-control select:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 3px;
+}
+@media (max-width: 520px) {
+  .picker {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
 }
 
 .switch {
@@ -437,6 +1220,8 @@ select {
 .wallpaper {
   position: relative;
   display: grid;
+  width: 100%;
+  grid-template-columns: minmax(0, 1fr);
   gap: 7px;
   padding: 0;
   border: 0;
@@ -449,11 +1234,13 @@ select {
 }
 .wallpaper img {
   width: 100%;
+  height: auto;
   aspect-ratio: 16 / 9;
   border-radius: 14px;
   object-fit: cover;
+  background: var(--glass);
   outline: 2px solid transparent;
-  outline-offset: 3px;
+  outline-offset: -2px;
   transition: outline-color 0.2s;
 }
 .wallpaper[aria-pressed='true'] {
@@ -477,11 +1264,11 @@ select {
   font-size: 13px;
   font-weight: 700;
 }
-.wallpaper:focus-visible {
-  outline: none;
-}
-.wallpaper:focus-visible img {
-  outline-color: var(--focus);
+.wallpaper:focus-visible,
+.add-photo:has(input:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 3px;
+  border-radius: 14px;
 }
 .wallpaper-cell {
   position: relative;
@@ -675,6 +1462,12 @@ select {
 .icon-eye-off {
   --icon: url('icon/eye-off.svg');
 }
+.icon-open {
+  --icon: url('icon/left.svg');
+}
+.icon-open .glyph {
+  transform: rotate(180deg);
+}
 .icon-up,
 .icon-down {
   --icon: url('icon/left.svg');
@@ -757,6 +1550,18 @@ select {
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
 }
+.stock-results {
+  display: grid;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.stock-results:empty {
+  display: none;
+}
+.stock-results .place {
+  width: 100%;
+  min-height: 44px;
+}
 .row.place {
   justify-items: start;
   gap: 2px;
@@ -768,6 +1573,121 @@ select {
 }
 
 /* System */
+#button-mapper {
+  overflow-wrap: anywhere;
+}
+.mapper-header {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+.mapper-header > :last-child {
+  grid-column: -2;
+}
+.mapper-header h3 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  text-align: center;
+}
+.mapper-header h3:only-child {
+  grid-column: 1 / -1;
+  margin: 0 6px;
+  text-align: left;
+}
+#button-mapper .pill-button {
+  min-height: 44px;
+}
+#button-mapper .hint {
+  margin: 4px 6px;
+  line-height: 1.5;
+}
+#button-mapper .hint:empty {
+  display: none;
+}
+#button-mapper textarea {
+  min-height: 120px;
+  resize: vertical;
+  padding: 12px 14px;
+  font: inherit;
+  color: inherit;
+}
+.mapper-error {
+  color: var(--danger);
+}
+.mapper-group-start,
+#button-mapper .group {
+  margin: 14px 0 0;
+}
+#button-mapper .action-row,
+.mapper-row {
+  min-height: 48px;
+}
+.mapper-row {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 6px;
+  padding: 0 8px 0 0;
+}
+.mapper-skeleton::before {
+  content: '';
+  width: 120px;
+  height: 12px;
+  margin-inline-start: 18px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+}
+.mapper-row .pill-button {
+  width: 44px;
+  font-size: 24px;
+}
+.mapper-pick {
+  display: grid;
+  gap: 4px;
+  align-content: center;
+  align-self: stretch;
+  min-height: 46px;
+  padding: 8px 18px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.mapper-pick .title {
+  font-size: 16px;
+  font-weight: 550;
+}
+.mapper-pick .muted {
+  font-size: 14px;
+}
+.mapper-press {
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  align-items: center;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+.mapper-press .muted {
+  text-align: right;
+}
+.mapper-pick:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+#button-mapper :focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+@media (max-width: 480px) {
+  .mapper-header {
+    grid-template-columns: 1fr 1fr;
+  }
+  .mapper-header h3 {
+    grid-area: 1 / 1 / 2 / -1;
+    text-align: left;
+  }
+}
+
 .update-card {
   gap: 6px;
 }
@@ -777,6 +1697,30 @@ select {
 }
 .update-card .muted {
   font-size: 14px;
+}
+#mapper-listening {
+  padding: 32px 24px;
+  text-align: center;
+  background: linear-gradient(#34383b, #24282d);
+  box-shadow: 0 16px 56px rgb(0 0 0 / 40%);
+}
+#mapper-listening span {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  margin: 0 auto 20px;
+  background: rgb(255 255 255 / 8%);
+  border: 1px solid var(--hairline);
+  border-radius: 50%;
+}
+#mapper-listening span::before {
+  content: '';
+  width: 38px;
+  height: 38px;
+  background: currentColor;
+  -webkit-mask: url('icon/remote-control.svg') center / contain no-repeat;
+  mask: url('icon/remote-control.svg') center / contain no-repeat;
 }
 .action-row {
   justify-items: start;
@@ -868,13 +1812,55 @@ select {
   border-color: rgba(255, 110, 110, 0.85);
   background: rgba(255, 110, 110, 0.12);
 }
-.widget-actions {
-  flex-wrap: wrap;
-  justify-content: flex-start;
+.tile-actions.widget-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  justify-self: end;
+  width: fit-content;
+  min-width: min(100%, 216px);
+  max-width: 100%;
 }
-.widget-actions .pill-button[aria-pressed='true'] {
-  background: var(--focus);
-  color: var(--focus-ink);
+.widget-actions .danger {
+  grid-column: 1 / -1;
+  justify-self: end;
+}
+.widget-actions .select-control select {
+  field-sizing: content;
+  text-align: center;
+  text-align-last: center;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  font-weight: 550;
+}
+.widget-actions .select-control select,
+.widget-actions .pill-button,
+.reset-dialog .pill-button {
+  min-height: 44px;
+  font-size: 14px;
+  line-height: 1.4;
+}
+.widget-actions .select-control select:hover,
+.widget-actions .pill-button:not(.danger):hover,
+.reset-dialog .pill-button:not(.strong):hover {
+  background: #40454b;
+}
+@media (max-width: 380px) {
+  .widget-actions .pill-button {
+    padding-inline: 10px;
+  }
+  .widget-actions .select-control select {
+    padding-inline: 10px 28px;
+  }
+  .widget-actions .select-control::after {
+    right: 12px;
+  }
+}
+.reset-dialog {
+  overscroll-behavior: contain;
+}
+.reset-dialog h2 {
+  color: var(--ink);
 }
 
 /* Shortcuts */
@@ -977,12 +1963,107 @@ select {
   font-weight: 500;
 }
 
-.foot {
+.info-button {
   display: grid;
-  gap: 4px;
-  justify-items: center;
-  margin-top: 30px;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+.info-button span {
+  display: grid;
+  width: 20px;
+  height: 20px;
+  place-items: center;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
   font-size: 13px;
+  font-weight: 600;
+}
+.info-button:hover {
+  background: var(--glass-strong);
+}
+.pairing-info,
+.remote-dialog {
+  width: min(440px, calc(100% - 32px));
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
+  padding: 24px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  background: var(--glass);
+  color: var(--ink);
+}
+.pairing-info::backdrop,
+.remote-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.65);
+}
+.pairing-info-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.pairing-info h2,
+.remote-dialog h2 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+}
+.power-actions {
+  display: grid;
+  gap: 12px;
+  margin-top: 24px;
+}
+.remote-dialog .text-field {
+  min-width: 0;
+  width: 100%;
+}
+.remote-dialog .tv-sleep {
+  margin-top: 24px;
+}
+@media (max-width: 380px) {
+  .remote-dialog {
+    padding: 18px;
+  }
+  .remote-dialog .tv-text {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.pairing-info p,
+.reset-dialog p {
+  margin: 20px 0 0;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.pairing-info-error {
+  color: var(--danger);
+}
+.tv-remote-error {
+  margin: 20px 0 0;
+  padding: 14px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: #101214;
+  color: var(--ink-soft);
+  font: 12px / 1.6 monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.pairing-info-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 24px;
 }
 .link {
   padding: 6px;

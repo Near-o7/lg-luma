@@ -6,7 +6,6 @@ import { prepareWebosRuntime, verifyWebosSdl } from './webos-runtime.mjs';
 import { isBundledWallpaperAsset, normalizeAndVerifyPackage } from './ipk.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
-const highResolution = process.argv.includes('--4k');
 const manifest = JSON.parse(await fs.readFile(path.join(root, 'appinfo.json'), 'utf8'));
 const project = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8'));
 if (
@@ -95,7 +94,6 @@ await fs.cp(path.join(out, 'assets'), path.join(stage, 'assets'), {
     ].includes(path.basename(source)) &&
     (!['wallpapers', 'thumbnails'].includes(path.basename(path.dirname(source))) ||
       isBundledWallpaperAsset(path.basename(source))) &&
-    (highResolution || !source.endsWith('@2x.jpg')) &&
     !(
       source.endsWith('.png') && ['logos', 'ui-icons'].includes(path.basename(path.dirname(source)))
     ),

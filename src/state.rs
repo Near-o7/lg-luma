@@ -11,23 +11,31 @@ use std::time::{Duration, Instant};
 
 pub const WIDGETS_SECTION: usize = 2;
 pub const SYSTEM_SECTION: usize = 3;
-/// Settings › System › Phone & computer.
+/// Settings › Control Center › Device Pairing.
 pub const WEB_ACCESS_SETTING: usize = 17;
 pub const APPS_SECTION: usize = 4;
 pub const INPUTS_SECTION: usize = 5;
-pub const SECTION_COUNT: usize = 6;
+pub const CONTROL_CENTER_SECTION: usize = 6;
+pub const REMOTE_SECTION: usize = 7;
+pub const CONTROL_CENTER_COLUMNS: usize = 4;
+pub const CONTROL_CENTER_TILE_COLUMNS: usize = 2;
+pub const CONTROL_CENTER_CELL: f32 = 76.;
+pub const CONTROL_CENTER_GAP: f32 = 12.;
+pub const SECTION_COUNT: usize = 8;
 pub const SETTINGS_ORDER: [usize; SECTION_COUNT] = [
     0,
+    CONTROL_CENTER_SECTION,
     APPS_SECTION,
     INPUTS_SECTION,
     1,
     WIDGETS_SECTION,
+    REMOTE_SECTION,
     SYSTEM_SECTION,
 ];
 pub const SETTINGS_BOTTOM_PADDING: f32 = 64.;
 pub const SETTINGS_LIST_BOTTOM_PADDING: f32 = 48.;
-/// System row registering Luma as a TV input (luma-helper tv-input). Rows up to 16 are taken
-/// (14 drawer app names, 15 drawer style, 16 attributions); 17 is reserved for web access.
+pub const REMOTE_SHORTCUT_ROW: usize = 20;
+/// System row registering Luma as a TV input (luma-helper tv-input).
 pub const TV_INPUT_ROW: usize = 18;
 /// App drawer row: the grid turns opaque before the motion ends (smooth_drawer_fade).
 pub const SMOOTH_DRAWER_FADE_SETTING: usize = 19;
@@ -175,12 +183,21 @@ pub enum Page {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Target {
     MarketSymbol(HomeWidget),
+    StockSearch,
+    StockResult(String),
     MarketCurrency,
     Nav(usize),
     InputsMenu,
     SettingsMenu,
     LumaSettings,
     TvSettings,
+    PairingShortcut,
+    GuestWifiShortcut,
+    GuestWifiSettings,
+    GuestWifiToggle,
+    GuestWifiSsid,
+    GuestWifiPassword,
+    GuestWifiClearPassword,
     InstallUpdate,
     ConfirmUpdate,
     CheckUpdates,
@@ -190,8 +207,6 @@ pub enum Target {
     App(String),
     DockApp(String),
     Input(String),
-    Filter(usize),
-    Search,
     Sidebar(usize),
     Setting(usize),
     Widget(usize),
@@ -248,6 +263,7 @@ pub enum Target {
     TileRemove(String),
     TileEditor,
     WebAccessToggle,
+    TvRemoteToggle,
     WebAccessPair,
     WebAccessDevice(String),
     WebAccessRevokeAll,
@@ -270,6 +286,9 @@ impl Rect {
     pub fn center(self) -> (f32, f32) {
         (self.x + self.w / 2., self.y + self.h / 2.)
     }
+    pub fn mirror(&mut self) {
+        self.x = 1920. - self.x - self.w;
+    }
     pub fn inset(self, n: f32) -> Self {
         Self::new(self.x + n, self.y + n, self.w - 2. * n, self.h - 2. * n)
     }
@@ -287,6 +306,7 @@ pub struct Control {
 #[derive(Clone, Debug)]
 pub enum Overlay {
     UpdateConfirmation { version: String },
+    MapperReset { index: usize },
     Inputs,
     Settings,
     Options { id: String, restore: Target },
@@ -298,6 +318,7 @@ pub enum Overlay {
     WallpaperUpload,
     TileEditor,
     WebAccessPair,
+    GuestWifi { session: crate::companion::Session },
     BackgroundOptions { id: String, restore: Target },
     BackgroundDelete { id: String, restore: Target },
     WidgetOptions { cell: usize },
@@ -326,19 +347,37 @@ pub enum Subpage {
     AppDrawerStyle,
     AppDrawer,
     RecentApps,
+    RemoteShortcut,
     TextRendering,
     WebAccess,
+    GuestWifi,
     WeatherIcons,
     Attributions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub enum TextField {
+    GuestWifiSsid,
+    GuestWifiPassword,
     GreetingName,
     Market(HomeWidget),
-    Apps,
+    StockSearch,
     Location,
     InputName,
+}
+
+impl TextField {
+    fn target(self) -> Target {
+        match self {
+            TextField::Location => Target::WeatherQuery,
+            TextField::InputName => Target::InputRename,
+            TextField::GreetingName => Target::GreetingName,
+            TextField::GuestWifiSsid => Target::GuestWifiSsid,
+            TextField::GuestWifiPassword => Target::GuestWifiPassword,
+            TextField::Market(kind) => Target::MarketSymbol(kind),
+            TextField::StockSearch => Target::StockSearch,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -347,6 +386,20 @@ pub enum Direction {
     Down,
     Left,
     Right,
+}
+
+impl Direction {
+    fn widget_cell(self, index: usize) -> usize {
+        match self {
+            Direction::Left if !index.is_multiple_of(HOME_GRID_COLUMNS) => index - 1,
+            Direction::Right if index % HOME_GRID_COLUMNS + 1 < HOME_GRID_COLUMNS => index + 1,
+            Direction::Up if index >= HOME_GRID_COLUMNS => index - HOME_GRID_COLUMNS,
+            Direction::Down if index + HOME_GRID_COLUMNS < HOME_GRID_CELLS => {
+                index + HOME_GRID_COLUMNS
+            }
+            _ => index,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -369,6 +422,8 @@ pub enum Effect {
     FireWebhook(CustomTile),
     Quit,
     Weather(weather::Command),
+    ButtonMapper(bool),
+    Shortcut(String),
     /// Read (`None`) or change Luma's TV input registration.
     TvInput(Option<bool>),
     UpdateDownload(String),
@@ -403,13 +458,12 @@ pub struct State {
     pub widget_position_cell: usize,
     pub active_weather: HomeWidget,
     pub extra_weather: Vec<weather::Weather>,
+    pub stock_search: crate::markets::StockSearch,
     pub markets: crate::markets::Markets,
     pub page: Page,
     pub focus: Target,
     pub inventory: Inventory,
     pub preferences: Preferences,
-    pub query: String,
-    pub filter: usize,
     pub section: usize,
     pub subpage: Option<Subpage>,
     pub scroll: f32,
@@ -449,6 +503,8 @@ pub struct State {
     pub web_access_pairing: Option<Result<crate::web_access::Pairing, String>>,
     /// Paired phones and computers, as the web access worker last reported them.
     pub web_devices: Vec<crate::web_access::Device>,
+    /// The whole-TV remote's connection, as the worker last reported it.
+    pub tv_remote: crate::tv_remote::Status,
     /// Devices removed in Settings, for the main loop to revoke.
     pub forget_web_devices: Vec<Option<String>>,
     /// Luma update (Settings → System), driven by the update worker.
@@ -460,7 +516,14 @@ pub struct State {
     pub text_editor: crate::text_input::Editor,
     pub input_name: String,
     pub recents: crate::recents::Recents,
+    pub shortcut: String,
+    pub buttons: crate::button_mapper::Session,
+    pub web_buttons: crate::button_mapper::Session,
     pub tv_input: TvInput,
+    /// Runtime-only clock format read from the TV; never written to preferences.
+    pub tv_hour_24: Option<bool>,
+    /// True while waiting for an initial async TV clock fallback read (before timeout).
+    pub tv_clock_pending: bool,
 }
 
 impl State {
@@ -482,8 +545,6 @@ impl State {
             focus: Target::Nav(0),
             inventory: Inventory::default(),
             preferences,
-            query: String::new(),
-            filter: 0,
             section: 0,
             subpage: None,
             scroll: 0.,
@@ -519,21 +580,63 @@ impl State {
             web_access_pairing: None,
             web_devices: vec![],
             forget_web_devices: vec![],
+            tv_remote: crate::tv_remote::Status::default(),
             update: crate::update::InstallStatus::default(),
             panel_started: None,
             weather: weather::Weather::default(),
             markets: crate::markets::Markets::default(),
+            stock_search: Default::default(),
             active_weather: HomeWidget::Weather,
             widget_position_cell: 0,
             extra_weather: (0..HOME_GRID_CELLS)
                 .map(|_| weather::Weather::default())
                 .collect(),
-            keyboard_field: TextField::Apps,
+            keyboard_field: TextField::Location,
             hardware_keyboard_connected: false,
             text_editor: crate::text_input::Editor::default(),
             input_name: String::new(),
             recents: crate::recents::Recents::default(),
+            shortcut: "unknown".into(),
+            buttons: Default::default(),
+            web_buttons: Default::default(),
             tv_input: TvInput::Unknown,
+            tv_hour_24: None,
+            tv_clock_pending: false,
+        }
+    }
+
+    /// Effective clock format: user's saved choice, else the TV's runtime setting/region,
+    /// else 12-hour for English and 24-hour for the other interface languages.
+    pub fn hour_24_clock(&self) -> bool {
+        self.preferences
+            .clock_hour_24
+            .or(self.tv_hour_24)
+            .unwrap_or(self.preferences.language != crate::i18n::Language::En)
+    }
+
+    /// Hide the header clock text only while the effective format would fall back to the
+    /// interface language and an initial async TV clock read is still pending.
+    pub fn hide_header_clock(&self) -> bool {
+        self.tv_clock_pending
+            && self.preferences.clock_hour_24.is_none()
+            && self.tv_hour_24.is_none()
+    }
+
+    pub fn set_tv_clock_pending(&mut self, pending: bool) {
+        if self.tv_clock_pending != pending {
+            self.tv_clock_pending = pending;
+            self.dirty = true;
+        }
+    }
+
+    pub fn tv_clock_response(&mut self, hour_24: Option<bool>) {
+        if let Some(hour_24) = hour_24
+            && self.tv_hour_24 != Some(hour_24)
+        {
+            self.tv_hour_24 = Some(hour_24);
+            if self.preferences.clock_hour_24.is_none() {
+                self.dirty = true;
+            }
         }
     }
 
@@ -783,6 +886,8 @@ impl State {
     }
 
     pub fn open(&mut self, index: usize) {
+        self.stock_search = Default::default();
+        self.buttons.model = None;
         self.weather.cancel_search();
         let previous_page = self.page;
         let previous_drawer_scroll = self.drawer_scroll();
@@ -807,8 +912,6 @@ impl State {
         if self.page == Page::Home {
             self.home_scroll = 0.;
         }
-        self.query.clear();
-        self.filter = 0;
         self.overlay = None;
         self.moving = None;
         self.subpage = None;
@@ -1124,6 +1227,14 @@ impl State {
         self.dirty = true;
     }
 
+    // Controls are already in screen coordinates; layout viewports are not.
+    fn viewport_contains(&self, mut viewport: Rect, x: f32, y: f32) -> bool {
+        if self.layout_rtl() {
+            viewport.mirror();
+        }
+        viewport.contains(x, y)
+    }
+
     pub fn hit_test(&self, controls: &[Control], x: f32, y: f32) -> Option<Target> {
         controls
             .iter()
@@ -1155,7 +1266,8 @@ impl State {
                     y: control.presented_y,
                     ..control.rect
                 };
-                rect.contains(x, y) && (!control.scrollable || viewport.contains(x, y))
+                rect.contains(x, y)
+                    && (!control.scrollable || self.viewport_contains(viewport, x, y))
             })
             .map(|control| control.target.clone())
     }
@@ -1175,7 +1287,9 @@ impl State {
             && self.subpage == Some(Subpage::Attributions)
             && self.overlay.is_none()
         {
-            if position.is_none_or(|(x, y)| self.attributions_viewport().contains(x, y)) {
+            if position
+                .is_none_or(|(x, y)| self.viewport_contains(self.attributions_viewport(), x, y))
+            {
                 self.scroll_attributions(controls, -y * 90.);
                 self.pointer = true;
             }
@@ -1184,11 +1298,14 @@ impl State {
         let backgrounds =
             self.page == Page::Settings && self.section == 1 && self.subpage.is_none();
         if self.managing_apps()
-            && position.is_some_and(|(x, y)| !self.app_settings_viewport().contains(x, y))
+            && position
+                .is_some_and(|(x, y)| !self.viewport_contains(self.app_settings_viewport(), x, y))
         {
             return false;
         }
-        if backgrounds && position.is_some_and(|(x, y)| !self.backgrounds_viewport().contains(x, y))
+        if backgrounds
+            && position
+                .is_some_and(|(x, y)| !self.viewport_contains(self.backgrounds_viewport(), x, y))
         {
             return false;
         }
@@ -1288,6 +1405,7 @@ impl State {
                 || matches!(&self.focus, Target::InputMode(id) if missing(id)))
         {
             self.section = INPUTS_SECTION;
+            self.stock_search = Default::default();
             self.subpage = None;
             self.scroll = 0.;
             self.focus = self
@@ -1433,7 +1551,11 @@ impl State {
             if self.subpage == Some(Subpage::WeatherLocation) {
                 self.weather.cancel_search();
             }
+            if self.section == REMOTE_SECTION && section != REMOTE_SECTION {
+                self.buttons.model = None;
+            }
             self.section = section;
+            self.stock_search = Default::default();
             self.subpage = None;
         }
         self.dirty = true;
@@ -1448,10 +1570,16 @@ impl State {
             if (self.page == Page::Home && matches!(self.focus, Target::App(_)))
                 || matches!(self.focus, Target::DockApp(_))
             {
-                if control.rect.x < HOME_STRIP_LEFT {
-                    self.home_scroll += control.rect.x - HOME_STRIP_LEFT;
-                } else if control.rect.x + control.rect.w > HOME_STRIP_RIGHT {
-                    self.home_scroll += control.rect.x + control.rect.w - HOME_STRIP_RIGHT;
+                // Scroll offsets are measured from the logical start of the strip.
+                let x = if self.layout_rtl() {
+                    1920. - control.rect.x - control.rect.w
+                } else {
+                    control.rect.x
+                };
+                if x < HOME_STRIP_LEFT {
+                    self.home_scroll += x - HOME_STRIP_LEFT;
+                } else if x + control.rect.w > HOME_STRIP_RIGHT {
+                    self.home_scroll += x + control.rect.w - HOME_STRIP_RIGHT;
                 }
             }
             if matches!(
@@ -1461,8 +1589,6 @@ impl State {
                     | Target::Input(_)
                     | Target::SettingsMenu
                     | Target::LumaSettings
-                    | Target::Filter(_)
-                    | Target::Search
                     | Target::Sidebar(_)
             ) || (self.page == Page::Apps
                 && self.drawer_scrolls_dock()
@@ -1526,19 +1652,17 @@ impl State {
             if self.section != section || self.subpage.is_some() {
                 self.scroll = 0.;
             }
+            if self.section == REMOTE_SECTION
+                && (section != REMOTE_SECTION || self.buttons.nested())
+            {
+                self.buttons.model = None;
+            }
             self.section = section;
+            self.stock_search = Default::default();
             self.subpage = None;
         }
         self.focus = target;
         self.dirty = true;
-    }
-
-    pub fn hidden_count(&self) -> usize {
-        self.inventory
-            .apps
-            .iter()
-            .filter(|app| self.preferences.hidden.contains(&app.id))
-            .count()
     }
 
     pub fn background_count(&self) -> usize {
@@ -1624,13 +1748,147 @@ impl State {
         vec![Effect::DeleteWallpaper(id.to_owned())]
     }
 
-    /// A Settings › System action from a paired phone or computer, as pressing its row does.
+    pub fn remote_page(&self) -> bool {
+        self.page == Page::Settings && self.section == REMOTE_SECTION && self.subpage.is_none()
+    }
+
+    pub fn editing_mapper(&self) -> bool {
+        self.remote_page() && !matches!(self.focus, Target::Sidebar(_))
+    }
+
+    pub fn web_private(&self) -> bool {
+        (self.subpage == Some(Subpage::WebAccess) && !self.whole_tv_ready())
+            || self.editing_mapper()
+            || matches!(self.subpage, Some(Subpage::GuestWifi | Subpage::Shortcuts))
+            || matches!(
+                self.overlay,
+                Some(
+                    Overlay::WebAccessPair
+                        | Overlay::GuestWifi { .. }
+                        | Overlay::TileEditor
+                        | Overlay::WallpaperUpload
+                        | Overlay::Delete { .. }
+                )
+            )
+    }
+
+    pub fn whole_tv_ready(&self) -> bool {
+        self.preferences.web_access
+            && self.preferences.tv_remote
+            && self.tv_remote == crate::tv_remote::Status::Ready
+    }
+
+    fn web_selectable(&self, target: &Target) -> bool {
+        // The paired remote can pass through this sidebar entry, but edits use
+        // the paired page's independent mapper session.
+        if *target == Target::Sidebar(REMOTE_SECTION)
+            || (self.remote_page() && !matches!(target, Target::Sidebar(_)))
+        {
+            return false;
+        }
+        if self.whole_tv_ready()
+            && matches!(
+                target,
+                Target::Setting(WEB_ACCESS_SETTING)
+                    | Target::WebAccessToggle
+                    | Target::TvRemoteToggle
+                    | Target::WebAccessPair
+                    | Target::WebAccessDevice(_)
+                    | Target::WebAccessRevokeAll
+            )
+        {
+            return true;
+        }
+        !matches!(
+            target,
+            Target::Setting(WEB_ACCESS_SETTING)
+                | Target::GuestWifiSettings
+                | Target::GuestWifiShortcut
+                | Target::GuestWifiToggle
+                | Target::GuestWifiSsid
+                | Target::GuestWifiPassword
+                | Target::GuestWifiClearPassword
+                | Target::PairingShortcut
+                | Target::Widget(2)
+                | Target::UploadWallpaper
+                | Target::TileEditor
+                | Target::WebAccessToggle
+                | Target::TvRemoteToggle
+                | Target::WebAccessPair
+                | Target::WebAccessDevice(_)
+                | Target::WebAccessRevokeAll
+                | Target::Option(2)
+                | Target::ConfirmDelete
+        )
+    }
+
+    pub fn web_key(&mut self, key: &str, controls: &[Control]) -> Vec<Effect> {
+        if self.web_private() {
+            return vec![];
+        }
+        match key {
+            "up" => self.direction(Direction::Up, controls),
+            "down" => self.direction(Direction::Down, controls),
+            // The paired remote may pass through the sidebar, but not enter the TV mapper.
+            "left" if !self.remote_page() || !self.layout_rtl() => {
+                self.direction(Direction::Left, controls)
+            }
+            "right" if !self.remote_page() || self.layout_rtl() => {
+                self.direction(Direction::Right, controls)
+            }
+            "ok" if self.web_selectable(&self.focus) => self.activate(),
+            "back" => self.back(),
+            "home" => self.return_home(),
+            "menu" => {
+                self.options();
+                vec![]
+            }
+            _ => vec![],
+        }
+    }
+
+    pub fn web_tap(&mut self, controls: &[Control], x: f32, y: f32) -> Vec<Effect> {
+        if !self.web_private()
+            && let Some(target) = self.hit_test(controls, x, y)
+            && self.web_selectable(&target)
+        {
+            self.pointer_focus(target);
+            return self.activate();
+        }
+        vec![]
+    }
+
+    /// Opens an app or sends a shortcut tile chosen on a paired phone or computer, as selecting
+    /// it on Home does.
+    pub fn web_launch(&mut self, id: &str) -> Vec<Effect> {
+        if self.launching || self.web_private() {
+            return vec![];
+        }
+        if let Some(tile) = self.preferences.custom_tile(id).cloned() {
+            return self.send_tile(tile);
+        }
+        if self.inventory.apps.iter().any(|app| app.id == id)
+            || self.inventory.inputs.iter().any(|input| input.id == id)
+        {
+            return vec![Effect::Launch(id.to_owned())];
+        }
+        vec![]
+    }
+
+    /// A System or Remote action from a paired device, as pressing its row does.
     pub fn web_action(&mut self, action: &str) -> Vec<Effect> {
         match action {
             "refresh" => vec![Effect::Reload],
             "reset_icons" => {
                 self.reset_icon_cache = true;
                 vec![]
+            }
+            a if a.starts_with("buttons_") && self.web_buttons.command(a) => {
+                self.dirty = true;
+                vec![Effect::ButtonMapper(true)]
+            }
+            a if a.starts_with("shortcut_") && self.web_buttons.shortcut_visible() => {
+                self.request_shortcut(&a["shortcut_".len()..])
             }
             "tv_input" => self.toggle_tv_input(),
             // The page's System tab reads the input registration like the TV's System section.
@@ -1752,21 +2010,46 @@ impl State {
                 }),
             SYSTEM_SECTION if self.available_update.is_some() => Target::InstallUpdate,
             SYSTEM_SECTION => Target::CheckUpdates,
+            REMOTE_SECTION if self.buttons.shortcut_visible() => {
+                Target::Setting(REMOTE_SHORTCUT_ROW)
+            }
+            REMOTE_SECTION => Target::Choice(
+                self.buttons
+                    .model
+                    .as_ref()
+                    .map_or(1, crate::button_mapper::first_row),
+            ),
+            CONTROL_CENTER_SECTION => Target::Setting(WEB_ACCESS_SETTING),
             _ => Target::Setting(1),
         }
     }
 
+    pub fn control_center_targets(&self) -> Vec<Target> {
+        let mut targets = vec![Target::TvSettings, Target::LumaSettings];
+        if self.preferences.guest_wifi {
+            targets.push(Target::GuestWifiShortcut);
+        }
+        if self.preferences.web_access {
+            targets.push(Target::PairingShortcut);
+        }
+        targets
+    }
+
+    fn animate_panel(&mut self) {
+        if !self.preferences.reduced_motion {
+            self.panel_started = Some(Instant::now());
+        }
+    }
+
     fn close_subpage(&mut self) {
+        self.stock_search = Default::default();
         if self.subpage == Some(Subpage::WeatherLocation) {
             self.weather.cancel_search();
         }
         self.panel_started = None;
         self.pointer = false;
         self.focus = match self.subpage.take() {
-            Some(Subpage::Market(kind)) => {
-                Target::WidgetCell(self.preferences.widget_position(kind).cell())
-            }
-            Some(Subpage::WidgetPosition(widget)) => {
+            Some(Subpage::Market(widget) | Subpage::WidgetPosition(widget)) => {
                 Target::WidgetCell(self.preferences.widget_position(widget).cell())
             }
             Some(Subpage::Greeting) => {
@@ -1819,6 +2102,7 @@ impl State {
                 Target::WeatherIcons
             }
             Some(Subpage::Attributions) => Target::Attributions,
+            Some(Subpage::RemoteShortcut) => Target::Setting(REMOTE_SHORTCUT_ROW),
             Some(Subpage::Language) => Target::Setting(4),
             Some(Subpage::TextRendering) => Target::Setting(7),
             Some(Subpage::AppSorting) => {
@@ -1830,12 +2114,135 @@ impl State {
                 Target::Setting(15)
             }
             Some(Subpage::WebAccess) => Target::Setting(WEB_ACCESS_SETTING),
+            Some(Subpage::GuestWifi) => Target::GuestWifiSettings,
             Some(Subpage::AppDrawer) => Target::Setting(13),
             Some(Subpage::RecentApps) => Target::Setting(12),
             None => Target::Sidebar(self.section),
         };
         self.scroll = 0.;
         self.dirty = true;
+    }
+
+    pub fn button_reply(
+        &mut self,
+        job: crate::button_mapper::Job,
+        reply: magic_mapper_runtime::editor::Reply,
+    ) {
+        let paired = job.paired;
+        let session = if paired {
+            &mut self.web_buttons
+        } else {
+            &mut self.buttons
+        };
+        use magic_mapper_runtime::editor::Request as MapperRequest;
+        let status = matches!(job.request, MapperRequest::Status);
+        let reset = job.reset.is_some();
+        let reset_applied = reset && reply.as_ref().is_ok_and(|r| r["stale"] != true);
+        let lifecycle = reset_applied
+            || (reply.is_ok()
+                && (job.startup.is_some()
+                    || matches!(
+                        job.request,
+                        MapperRequest::Stop | MapperRequest::Start | MapperRequest::Install
+                    )));
+        let refresh = lifecycle
+            || reset
+            || matches!(
+                job.request,
+                MapperRequest::Import(_) | MapperRequest::Configure(_)
+            );
+        // Leaving the originating menu cannot undo a completed reset. Invalidate
+        // the other editor and shortcut even if this session has since closed.
+        let current = session.complete(job, reply);
+        if !current && !reset_applied {
+            return;
+        }
+        self.dirty = true;
+        if lifecycle {
+            if paired {
+                self.reset_tv_mapper();
+            } else {
+                self.web_buttons.model = None;
+            }
+        }
+        if refresh && self.shortcut != "busy" {
+            self.shortcut = "unknown".into();
+        }
+        if !paired
+            && self.remote_page()
+            && self.overlay.is_none()
+            && matches!(self.focus, Target::Choice(_))
+        {
+            if (status || lifecycle) && !self.buttons.nested() {
+                self.focus = self.section_entry();
+            } else {
+                self.button_focus();
+            }
+        }
+    }
+
+    fn reset_tv_mapper(&mut self) {
+        if matches!(self.overlay, Some(Overlay::MapperReset { .. })) {
+            self.back();
+        }
+        self.buttons.model = None;
+        if self.subpage == Some(Subpage::RemoteShortcut) {
+            self.close_subpage();
+        }
+        if self.editing_mapper() {
+            self.focus = self.section_entry();
+        }
+    }
+
+    fn button_focus(&mut self) {
+        if let Some(m) = &self.buttons.model {
+            self.focus = Target::Choice(
+                m.keyboard
+                    .as_ref()
+                    .map_or_else(|| m.selection(), |k| k.focus),
+            );
+        }
+    }
+    fn button_input(
+        &mut self,
+        action: impl FnOnce(&mut magic_mapper_runtime::editor::Model),
+    ) -> Vec<Effect> {
+        self.dirty = true;
+        let Some(m) = &mut self.buttons.model else {
+            return vec![];
+        };
+        if m.busy {
+            return vec![];
+        }
+        if let Target::Choice(i) = self.focus {
+            if let Some(k) = &mut m.keyboard {
+                k.focus = i.min(k.keys().len() - 1);
+            } else if crate::button_mapper::visible_rows(m).any(|index| index == i)
+                && !crate::button_mapper::disabled(m, i)
+            {
+                m.select(i);
+            } else {
+                return vec![];
+            }
+        }
+        action(m);
+        crate::button_mapper::adapt_panel(m, &mut self.buttons.feedback, None);
+        if m.exit {
+            m.exit = false;
+            self.focus = Target::Sidebar(REMOTE_SECTION);
+            return vec![];
+        }
+        let pending = m.next.is_some();
+        self.button_focus();
+        if pending {
+            vec![Effect::ButtonMapper(false)]
+        } else {
+            vec![]
+        }
+    }
+    /// Whether the scene is mirrored (see view::Scene::mirror).
+    pub fn layout_rtl(&self) -> bool {
+        self.preferences.language.is_rtl()
     }
 
     pub fn direction(&mut self, direction: Direction, controls: &[Control]) -> Vec<Effect> {
@@ -1857,6 +2264,16 @@ impl State {
                 }
             }
         }
+        // Navigation is defined on the left-to-right layout; a mirrored scene
+        // swaps what Left and Right mean on screen. The Latin on-screen
+        // keyboard keeps its left-to-right keys.
+        let screen_direction = direction;
+        let swap = self.layout_rtl() && !matches!(self.overlay, Some(Overlay::Keyboard));
+        let direction = match direction {
+            Direction::Left if swap => Direction::Right,
+            Direction::Right if swap => Direction::Left,
+            other => other,
+        };
         self.pointer = false;
         self.dirty = true;
         if self.recents_open() {
@@ -1885,14 +2302,7 @@ impl State {
                 Direction::Left if index % HOME_GRID_COLUMNS == 0 => {
                     Target::Sidebar(WIDGETS_SECTION)
                 }
-                Direction::Left => Target::WidgetCell(index - 1),
-                Direction::Right if index % HOME_GRID_COLUMNS + 1 < HOME_GRID_COLUMNS => {
-                    Target::WidgetCell(index + 1)
-                }
-                Direction::Up if index >= HOME_GRID_COLUMNS => {
-                    Target::WidgetCell(index - HOME_GRID_COLUMNS)
-                }
-                Direction::Up => {
+                Direction::Up if index < HOME_GRID_COLUMNS => {
                     if index % HOME_GRID_COLUMNS == 0 {
                         Target::Widget(2)
                     } else if index % HOME_GRID_COLUMNS == 1 {
@@ -1901,10 +2311,7 @@ impl State {
                         Target::WidgetAdd
                     }
                 }
-                Direction::Down if index + HOME_GRID_COLUMNS < HOME_GRID_CELLS => {
-                    Target::WidgetCell(index + HOME_GRID_COLUMNS)
-                }
-                _ => self.focus.clone(),
+                _ => Target::WidgetCell(direction.widget_cell(index)),
             };
             self.focus(target, controls);
             return vec![];
@@ -1965,13 +2372,35 @@ impl State {
                     .map(|input| Target::Input(input.id.clone()))
                     .collect()
             } else {
-                vec![Target::LumaSettings, Target::TvSettings]
+                self.control_center_targets()
             };
             if let Some(index) = targets.iter().position(|target| *target == self.focus) {
-                let next = match direction {
-                    Direction::Up => index.saturating_sub(1),
-                    Direction::Down => (index + 1).min(targets.len() - 1),
-                    _ => index,
+                let next = if matches!(self.overlay, Some(Overlay::Settings)) {
+                    // Controls occupy the rightmost two columns, with partial rows aligned right.
+                    let columns = CONTROL_CENTER_TILE_COLUMNS;
+                    let row_start = index / columns * columns;
+                    let row_items = (targets.len() - row_start).min(columns);
+                    let column = columns - row_items + index % columns;
+                    match direction {
+                        Direction::Up if row_start >= columns => row_start - columns + column,
+                        Direction::Down if row_start + columns < targets.len() => {
+                            let next_start = row_start + columns;
+                            let next_items = (targets.len() - next_start).min(columns);
+                            next_start
+                                + column
+                                    .saturating_sub(columns - next_items)
+                                    .min(next_items - 1)
+                        }
+                        Direction::Left if index > row_start => index - 1,
+                        Direction::Right if index + 1 < row_start + row_items => index + 1,
+                        _ => index,
+                    }
+                } else {
+                    match direction {
+                        Direction::Up => index.saturating_sub(1),
+                        Direction::Down => (index + 1).min(targets.len() - 1),
+                        _ => index,
+                    }
                 };
                 self.focus = targets[next].clone();
             }
@@ -1983,7 +2412,12 @@ impl State {
         }
         if matches!(
             self.overlay,
-            Some(Overlay::WallpaperUpload | Overlay::TileEditor | Overlay::WebAccessPair)
+            Some(
+                Overlay::WallpaperUpload
+                    | Overlay::TileEditor
+                    | Overlay::WebAccessPair
+                    | Overlay::GuestWifi { .. }
+            )
         ) {
             return vec![];
         }
@@ -2078,6 +2512,9 @@ impl State {
                         targets[(index + 1).min(targets.len() - 1)].clone(),
                         controls,
                     ),
+                    Direction::Down if self.subpage == Some(Subpage::WebAccess) => {
+                        self.focus(Target::WebAccessPair, controls)
+                    }
                     Direction::Down if self.page == Page::Home && self.dock_apps().is_empty() => {
                         self.open(1);
                         self.focus = self.first_content();
@@ -2167,11 +2604,33 @@ impl State {
                     return vec![];
                 }
             }
+            let pairing_rows;
+            let stock_rows;
             let setting_rows: Option<&[Target]> = match self.subpage {
+                Some(Subpage::WebAccess) => {
+                    // Follow the rendered device list, including rows scrolled above the header.
+                    pairing_rows = controls
+                        .iter()
+                        .filter(|row| row.scrollable)
+                        .map(|row| row.target.clone())
+                        .collect::<Vec<_>>();
+                    Some(&pairing_rows)
+                }
                 Some(Subpage::Market(kind)) if kind.kind() == HomeWidget::Crypto => {
                     Some(&[Target::MarketSymbol(kind), Target::MarketCurrency])
                 }
-                Some(Subpage::Market(kind)) => Some(&[Target::MarketSymbol(kind)]),
+                Some(Subpage::Market(kind)) => {
+                    stock_rows = std::iter::once(Target::MarketSymbol(kind))
+                        .chain([Target::StockSearch])
+                        .chain(
+                            self.stock_search
+                                .results
+                                .iter()
+                                .map(|listing| Target::StockResult(listing.symbol.clone())),
+                        )
+                        .collect::<Vec<_>>();
+                    Some(&stock_rows)
+                }
                 Some(Subpage::Greeting) => Some(&[
                     Target::DateToggle,
                     Target::DateFormat,
@@ -2223,6 +2682,7 @@ impl State {
                                 | Target::WeatherStyle
                                 | Target::WeatherIcons
                                 | Target::MarketSymbol(_)
+                                | Target::StockSearch
                                 | Target::MoveWidget(_)
                         ) =>
                     {
@@ -2232,11 +2692,38 @@ impl State {
                 }
                 return vec![];
             }
+            if self.editing_mapper() {
+                if self.buttons.shortcut_visible()
+                    && let Some(m) = &self.buttons.model
+                {
+                    let first = Target::Choice(crate::button_mapper::first_row(m));
+                    if self.focus == Target::Setting(REMOTE_SHORTCUT_ROW) {
+                        match direction {
+                            Direction::Left => return self.back(),
+                            Direction::Right => return self.activate(),
+                            Direction::Down if !m.busy => {
+                                self.focus = first;
+                                self.dirty = true;
+                            }
+                            _ => {}
+                        }
+                        return vec![];
+                    }
+                    if self.focus == first && matches!(direction, Direction::Up) {
+                        self.focus = Target::Setting(REMOTE_SHORTCUT_ROW);
+                        self.dirty = true;
+                        return vec![];
+                    }
+                }
+                if matches!(self.focus, Target::Choice(_)) {
+                    return self.button_input(|m| crate::button_mapper::navigate(m, direction));
+                }
+            }
             if let Target::Choice(index) = self.focus {
                 let count = match self.subpage {
+                    Some(Subpage::ClockFormat) => crate::model::CLOCK_FORMATS.len(),
                     Some(
-                        Subpage::ClockFormat
-                        | Subpage::TimeFormat
+                        Subpage::TimeFormat
                         | Subpage::Temperature
                         | Subpage::TextRendering
                         | Subpage::AppSorting
@@ -2246,6 +2733,7 @@ impl State {
                     Some(Subpage::RecentApps) => crate::model::RecentAppsBehavior::ALL.len(),
                     Some(Subpage::WeatherIcons) => crate::model::WeatherIconStyle::ALL.len(),
                     Some(Subpage::InputIcons(_)) => crate::model::INPUT_ICONS.len() + 1,
+                    Some(Subpage::RemoteShortcut) => crate::web_settings::SHORTCUT_OPTIONS.len(),
                     Some(Subpage::Language) => Language::ALL.len(),
                     Some(Subpage::DateFormat) => crate::model::DateFormat::ALL.len(),
                     _ => 3,
@@ -2336,10 +2824,11 @@ impl State {
                 self.focus,
                 Target::TileEditor
                     | Target::Tile(_)
-                    | Target::WebAccessToggle
-                    | Target::WebAccessPair
-                    | Target::WebAccessDevice(_)
-                    | Target::WebAccessRevokeAll
+                    | Target::GuestWifiSettings
+                    | Target::GuestWifiToggle
+                    | Target::GuestWifiSsid
+                    | Target::GuestWifiPassword
+                    | Target::GuestWifiClearPassword
                     | Target::InputMode(_)
                     | Target::WeatherLocation
                     | Target::WeatherTemperature
@@ -2356,14 +2845,16 @@ impl State {
             }
             if matches!(
                 self.focus,
-                Target::Setting(0 | 1 | 4 | 7 | 10 | 13 | 15 | WEB_ACCESS_SETTING)
-                    | Target::Widget(_)
+                Target::Setting(
+                    0 | 1 | 4 | 7 | 10 | 13 | 15 | WEB_ACCESS_SETTING | REMOTE_SHORTCUT_ROW
+                ) | Target::Widget(_)
                     | Target::MoveWidget(_)
                     | Target::InputMode(_)
                     | Target::WeatherLocation
                     | Target::WeatherTemperature
                     | Target::WeatherStyle
                     | Target::Attributions
+                    | Target::GuestWifiSettings
             ) && matches!(direction, Direction::Right)
             {
                 return self.activate();
@@ -2389,11 +2880,13 @@ impl State {
                 self.focus(Target::SettingsMenu, controls);
                 return vec![];
             }
-            if self.focus == Target::Setting(1) && matches!(direction, Direction::Up) {
-                self.focus(Target::SettingsMenu, controls);
-                return vec![];
-            }
-            if self.focus == Target::WebAccessToggle && matches!(direction, Direction::Up) {
+            if (self.focus == Target::Setting(1)
+                || (self.section == CONTROL_CENTER_SECTION
+                    && self.subpage.is_none()
+                    && self.focus == Target::Setting(WEB_ACCESS_SETTING))
+                || self.focus == Target::GuestWifiToggle)
+                && matches!(direction, Direction::Up)
+            {
                 self.focus(Target::SettingsMenu, controls);
                 return vec![];
             }
@@ -2457,38 +2950,6 @@ impl State {
                     }
                     _ => {}
                 }
-                return vec![];
-            }
-            if self.focus == Target::Search {
-                match direction {
-                    Direction::Left => {
-                        self.focus(Target::Filter(4), controls);
-                        return vec![];
-                    }
-                    Direction::Up => {
-                        let target = self
-                            .dock_apps()
-                            .last()
-                            .map_or(Target::SettingsMenu, |app| Target::DockApp(app.id.clone()));
-                        self.focus(target, controls);
-                        return vec![];
-                    }
-                    _ => {}
-                }
-            }
-            if let Target::Filter(index) = self.focus {
-                let target = match direction {
-                    Direction::Left if index > 1 => Target::Filter(index - 1),
-                    Direction::Left => Target::InputsMenu,
-                    Direction::Right if index < 4 => Target::Filter(index + 1),
-                    Direction::Right => Target::Search,
-                    Direction::Down => self.first_content(),
-                    Direction::Up => self
-                        .dock_apps()
-                        .first()
-                        .map_or(Target::InputsMenu, |app| Target::DockApp(app.id.clone())),
-                };
-                self.focus(target, controls);
                 return vec![];
             }
             if self.page == Page::Apps
@@ -2621,6 +3082,7 @@ impl State {
             }
             if matches!(self.focus, Target::Nav(_)) && matches!(direction, Direction::Down) {
                 if self.page == Page::Settings {
+                    self.stock_search = Default::default();
                     self.subpage = None;
                     self.section = 0;
                 }
@@ -2670,7 +3132,8 @@ impl State {
                     return None;
                 }
                 let (cx, cy) = candidate.rect.center();
-                let (primary, cross, overlap) = match direction {
+                // The controls already have their final screen coordinates.
+                let (primary, cross, overlap) = match screen_direction {
                     Direction::Up => (
                         y - cy,
                         (x - cx).abs(),
@@ -2705,6 +3168,14 @@ impl State {
         vec![]
     }
 
+    pub fn context_click(&mut self) -> Vec<Effect> {
+        if self.overlay.is_none() && matches!(self.focus, Target::Setting(REMOTE_SHORTCUT_ROW)) {
+            return self.activate();
+        }
+        self.options();
+        vec![]
+    }
+
     pub fn options(&mut self) {
         if self.overlay.is_some() || self.moving.is_some() {
             return;
@@ -2716,9 +3187,7 @@ impl State {
                     restore: self.focus.clone(),
                 });
                 self.focus = Target::UseBackground;
-                if !self.preferences.reduced_motion {
-                    self.panel_started = Some(Instant::now());
-                }
+                self.animate_panel();
                 self.dirty = true;
             }
         } else if let Target::Tile(id) = &self.focus {
@@ -2738,11 +3207,83 @@ impl State {
                 restore: self.focus.clone(),
             });
             self.focus = Target::OpenApp;
-            if !self.preferences.reduced_motion {
-                self.panel_started = Some(Instant::now());
-            }
+            self.animate_panel();
             self.dirty = true;
         }
+    }
+
+    pub fn button_mapper_due(&mut self) -> Option<Effect> {
+        if !self.remote_page() || self.buttons.model.is_some() {
+            return None;
+        }
+        self.buttons.open();
+        self.dirty = true;
+        Some(Effect::ButtonMapper(false))
+    }
+
+    pub fn rule_apps(&self) -> serde_json::Value {
+        let mut apps: Vec<_> = self
+            .inventory
+            .apps
+            .iter()
+            .filter(|app| {
+                !self.preferences.hidden.contains(&app.id)
+                    && !crate::scroll_preview::is_placeholder(&app.id)
+                    && !app.id.starts_with("luma.usb.")
+                    && !app.id.starts_with(crate::model::CUSTOM_TILE_PREFIX)
+            })
+            .map(|app| (&app.id, &app.title))
+            .collect();
+        apps.sort_by_cached_key(|(_, name)| name.to_lowercase());
+        let rows: Vec<_> = apps
+            .into_iter()
+            .map(|(id, title)| serde_json::json!({"id":id,"title":title}))
+            .collect();
+        serde_json::json!({"apps":rows})
+    }
+
+    fn request_shortcut(&mut self, button: &str) -> Vec<Effect> {
+        if self.shortcut == "busy"
+            || (button != "status"
+                && !crate::web_settings::SHORTCUT_OPTIONS
+                    .iter()
+                    .any(|&(key, _)| key == button))
+        {
+            return vec![];
+        }
+        self.shortcut = "busy".into();
+        self.dirty = true;
+        vec![Effect::Shortcut(button.to_owned())]
+    }
+
+    pub fn shortcut_response(&mut self, result: Result<String, String>) {
+        self.shortcut = result.unwrap_or_else(|_| "unavailable".into());
+        if matches!(self.shortcut.as_str(), "blocked" | "inactive") {
+            self.reset_tv_mapper();
+            self.web_buttons.model = None;
+        }
+        self.dirty = true;
+        if let Some(key) = match self.shortcut.as_str() {
+            "inactive" => Some("shortcutInactive"),
+            "blocked" => Some("shortcutBlocked"),
+            "conflict" => Some("shortcutConflict"),
+            "unavailable" => Some("shortcutUnavailable"),
+            _ => None,
+        } && self.subpage == Some(Subpage::RemoteShortcut)
+        {
+            self.notify(self.preferences.language.t(key));
+        }
+    }
+
+    pub fn shortcut_due(&mut self) -> Option<Effect> {
+        if self.page == Page::Settings
+            && self.section == REMOTE_SECTION
+            && self.buttons.shortcut_visible()
+            && self.shortcut == "unknown"
+        {
+            return self.request_shortcut("status").pop();
+        }
+        None
     }
 
     /// The first time the System section shows, read whether LG lists Luma as an input.
@@ -2826,9 +3367,6 @@ impl State {
         self.preferences.favorites = Some(favorites);
         self.preferences.hidden.retain(|item| item != &id);
         self.inventory.apps.retain(|app| app.id != id);
-        if self.filter == 5 && self.hidden_count() == 0 {
-            self.filter = 0;
-        }
         if matches!(&self.overlay, Some(Overlay::Delete { id: current, .. } | Overlay::Options { id: current, .. }) if current == &id)
         {
             self.overlay = None;
@@ -2873,7 +3411,7 @@ impl State {
         }
         if self.hardware_editing() {
             let mut draft = self.editing_text().to_owned();
-            let limit = if matches!(self.keyboard_field, TextField::Location | TextField::Apps) {
+            let limit = if self.keyboard_field == TextField::Location {
                 120
             } else {
                 INPUT_NAME_LIMIT
@@ -2891,28 +3429,19 @@ impl State {
                         .take(120usize.saturating_sub(query.chars().count())),
                 );
                 self.weather.edit(query);
-                self.dirty = true;
-                return;
-            }
-            if matches!(
-                self.keyboard_field,
-                TextField::InputName | TextField::GreetingName | TextField::Market(_)
-            ) {
+            } else {
                 let length = self.input_name.chars().count();
                 self.input_name.extend(
-                    text.chars()
-                        .filter(|c| !c.is_control())
-                        .take(INPUT_NAME_LIMIT.saturating_sub(length)),
+                    text.chars().filter(|c| !c.is_control()).take(
+                        (if matches!(self.keyboard_field, TextField::GuestWifiPassword) {
+                            63usize
+                        } else {
+                            INPUT_NAME_LIMIT
+                        })
+                        .saturating_sub(length),
+                    ),
                 );
-                self.dirty = true;
-                return;
             }
-            self.query.extend(
-                text.chars()
-                    .filter(|c| !c.is_control())
-                    .take(120usize.saturating_sub(self.query.chars().count())),
-            );
-            self.set_scroll(0.);
             self.dirty = true;
         }
     }
@@ -2930,13 +3459,8 @@ impl State {
                 let mut query = self.weather.query.clone();
                 query.pop();
                 self.weather.edit(query);
-            } else if matches!(
-                self.keyboard_field,
-                TextField::InputName | TextField::GreetingName | TextField::Market(_)
-            ) {
-                self.input_name.pop();
             } else {
-                self.query.pop();
+                self.input_name.pop();
             }
             self.dirty = true;
         }
@@ -2961,8 +3485,10 @@ impl State {
             Target::WeatherQuery => Some(TextField::Location),
             Target::InputRename => Some(TextField::InputName),
             Target::GreetingName => Some(TextField::GreetingName),
+            Target::GuestWifiSsid => Some(TextField::GuestWifiSsid),
+            Target::GuestWifiPassword => Some(TextField::GuestWifiPassword),
             Target::MarketSymbol(kind) => Some(TextField::Market(kind)),
-            Target::Search => Some(TextField::Apps),
+            Target::StockSearch => Some(TextField::StockSearch),
             _ => None,
         }
     }
@@ -2977,6 +3503,8 @@ impl State {
             };
             self.keyboard_field = field;
             self.input_name = match field {
+                TextField::GuestWifiSsid => self.preferences.guest_wifi_ssid.clone(),
+                TextField::GuestWifiPassword => self.preferences.guest_wifi_password.clone(),
                 TextField::GreetingName => self.preferences.greeting_name.clone(),
                 TextField::InputName => {
                     if let Some(Subpage::Input(id)) = &self.subpage {
@@ -2989,6 +3517,7 @@ impl State {
                         String::new()
                     }
                 }
+                TextField::StockSearch => self.stock_search.query.clone(),
                 TextField::Market(kind) => crate::markets::settings(&self.preferences, kind)
                     .symbol
                     .clone(),
@@ -3007,10 +3536,6 @@ impl State {
     fn set_editing_text(&mut self, text: String) {
         match self.keyboard_field {
             TextField::Location => self.weather.edit(text),
-            TextField::Apps => {
-                self.query = text;
-                self.scroll = 0.;
-            }
             _ => self.input_name = text,
         }
         self.dirty = true;
@@ -3037,6 +3562,9 @@ impl State {
     }
 
     pub fn editing_display(&self) -> String {
+        if self.keyboard_field == TextField::GuestWifiPassword {
+            return format!("{}|", "•".repeat(self.editing_text().chars().count()));
+        }
         if self.hardware_editing() {
             self.text_editor.display(self.editing_text())
         } else {
@@ -3046,11 +3574,20 @@ impl State {
 
     pub fn submit_hardware_text(&mut self) -> Vec<Effect> {
         let location = self.hardware_editing() && self.keyboard_field == TextField::Location;
-        let mut pending = self.finish_text_input();
+        let mut pending = self.submit_text_input();
         if location {
             pending.extend(self.activate());
         }
         pending
+    }
+
+    // Only Enter or Done authorizes sending a query to the provider.
+    pub fn submit_text_input(&mut self) -> Vec<Effect> {
+        if self.text_input_active() && self.keyboard_field == TextField::StockSearch {
+            self.stock_search
+                .submit(std::mem::take(&mut self.input_name));
+        }
+        self.finish_text_input()
     }
 
     pub fn finish_text_input(&mut self) -> Vec<Effect> {
@@ -3066,6 +3603,39 @@ impl State {
     }
 
     fn commit_text_input(&mut self) -> Vec<Effect> {
+        if matches!(
+            self.keyboard_field,
+            TextField::GuestWifiSsid | TextField::GuestWifiPassword
+        ) {
+            let draft = std::mem::take(&mut self.input_name);
+            let limit = if self.keyboard_field == TextField::GuestWifiSsid {
+                32
+            } else {
+                63
+            };
+            if draft.len() > limit
+                || draft.chars().any(char::is_control)
+                || (self.keyboard_field == TextField::GuestWifiPassword
+                    && !draft.is_empty()
+                    && (draft.len() < 8 || !draft.is_ascii()))
+            {
+                self.notify(self.preferences.language.t("guestWifiInvalid"));
+                return vec![];
+            }
+            if draft.is_empty() {
+                return vec![];
+            }
+            let saved = if self.keyboard_field == TextField::GuestWifiSsid {
+                &mut self.preferences.guest_wifi_ssid
+            } else {
+                &mut self.preferences.guest_wifi_password
+            };
+            if *saved != draft {
+                *saved = draft;
+                return vec![Effect::Save];
+            }
+            return vec![];
+        }
         if self.keyboard_field == TextField::GreetingName {
             let name = clean_input_name(&std::mem::take(&mut self.input_name));
             if !name.is_empty() && self.preferences.greeting_name != name {
@@ -3074,7 +3644,12 @@ impl State {
             }
             return vec![];
         }
+        if self.keyboard_field == TextField::StockSearch {
+            self.input_name.clear();
+            return vec![];
+        }
         if let TextField::Market(kind) = self.keyboard_field {
+            self.stock_search = Default::default();
             let draft = std::mem::take(&mut self.input_name);
             if draft.trim().is_empty() {
                 return vec![];
@@ -3144,9 +3719,6 @@ impl State {
         }
         self.preferences.favorites = Some(next_favorites);
         self.preferences.hidden = next_hidden;
-        if self.filter == 5 && self.hidden_count() == 0 {
-            self.filter = 0;
-        }
         self.reconcile_focus();
         self.dirty = true;
         vec![Effect::Save]
@@ -3371,6 +3943,9 @@ impl State {
         {
             self.use_background(settings.background.clone());
         }
+        self.preferences.tv_remote = settings.tv_remote;
+        self.preferences.web_access = settings.web_access;
+        self.preferences.guest_wifi = settings.guest_wifi;
         if settings.text_rendering != self.preferences.text_rendering {
             self.preferences.text_rendering = settings.text_rendering;
             self.notify(self.preferences.language.t("textRenderingRestart"));
@@ -3396,7 +3971,7 @@ impl State {
                 .toggle_weather_widget_size(HomeWidget::Weather);
         }
         let preferences = &mut self.preferences;
-        preferences.hour_24 = settings.hour_24;
+        preferences.clock_hour_24 = settings.hour_24;
         preferences.show_seconds = settings.show_seconds;
         preferences.language = settings.language;
         preferences.app_sorting = settings.app_sorting;
@@ -3497,27 +4072,13 @@ impl State {
             end += 1;
         }
         query.replace_range(start..end, "");
-        if self.keyboard_field == TextField::Location {
-            self.weather.edit(query);
-        } else if matches!(
-            self.keyboard_field,
-            TextField::InputName | TextField::GreetingName | TextField::Market(_)
-        ) {
-            self.input_name = query;
-        } else {
-            self.query = query;
-            self.set_scroll(0.);
-        }
-        self.dirty = true;
+        self.set_editing_text(query);
     }
 
     pub fn editing_text(&self) -> &str {
         match self.keyboard_field {
             TextField::Location => &self.weather.query,
-            TextField::InputName => &self.input_name,
-            TextField::GreetingName => &self.input_name,
-            TextField::Market(_) => &self.input_name,
-            TextField::Apps => &self.query,
+            _ => &self.input_name,
         }
     }
     pub fn open_keyboard(&mut self, field: TextField) {
@@ -3525,21 +4086,12 @@ impl State {
         // Pointer activation explicitly requests the on-screen keyboard, even
         // with a hardware keyboard connected. Keyboard navigation stays inline.
         if self.hardware_keyboard_connected && !self.pointer {
-            self.focus = match field {
-                TextField::Location => Target::WeatherQuery,
-                TextField::InputName => Target::InputRename,
-                TextField::GreetingName => Target::GreetingName,
-                TextField::Market(kind) => Target::MarketSymbol(kind),
-                TextField::Apps => Target::Search,
-            };
+            self.focus = field.target();
             self.overlay = None;
             self.use_hardware_keyboard();
             return;
         }
-        if matches!(
-            field,
-            TextField::InputName | TextField::GreetingName | TextField::Market(_)
-        ) {
+        if field != TextField::Location {
             // The TV keyboard starts empty, so a new name replaces the old one.
             self.input_name.clear();
         }
@@ -3549,22 +4101,14 @@ impl State {
             target_arch = "arm"
         )) {
             self.overlay = Some(Overlay::SystemKeyboard);
-            self.focus = match field {
-                TextField::Location => Target::WeatherQuery,
-                TextField::InputName => Target::InputRename,
-                TextField::GreetingName => Target::GreetingName,
-                TextField::Market(kind) => Target::MarketSymbol(kind),
-                TextField::Apps => Target::Search,
-            };
+            self.focus = field.target();
             self.panel_started = None;
             self.dirty = true;
             return;
         }
         self.overlay = Some(Overlay::Keyboard);
         self.focus = Target::Key(0);
-        if !self.preferences.reduced_motion {
-            self.panel_started = Some(Instant::now());
-        }
+        self.animate_panel();
         self.dirty = true;
     }
     fn open_location(&mut self) {
@@ -3572,18 +4116,13 @@ impl State {
         self.subpage = Some(Subpage::WeatherLocation);
         self.focus = Target::WeatherQuery;
         self.scroll = 0.;
-        if !self.preferences.reduced_motion {
-            self.panel_started = Some(Instant::now());
-        }
+        self.animate_panel();
         self.dirty = true;
     }
     fn keyboard_return(&self) -> Target {
         match self.keyboard_field {
             TextField::Location => Target::WeatherSearch,
-            TextField::InputName => Target::InputRename,
-            TextField::GreetingName => Target::GreetingName,
-            TextField::Market(kind) => Target::MarketSymbol(kind),
-            TextField::Apps => Target::Search,
+            field => field.target(),
         }
     }
 
@@ -3629,6 +4168,41 @@ impl State {
                 self.section = 0;
                 self.focus = Target::Sidebar(0);
             }
+            Target::PairingShortcut => {
+                self.open(2);
+                self.section = CONTROL_CENTER_SECTION;
+                self.subpage = Some(Subpage::WebAccess);
+                self.focus = Target::WebAccessPair;
+            }
+            Target::GuestWifiShortcut => {
+                if let Some(payload) = self.preferences.guest_wifi_payload()
+                    && let Ok(session) = crate::companion::qr(payload)
+                {
+                    self.overlay = Some(Overlay::GuestWifi { session });
+                    self.focus = Target::CloseDialog;
+                    self.pressed = None;
+                } else {
+                    self.focus = Target::GuestWifiSettings;
+                    self.activate();
+                    self.notify(self.preferences.language.t("guestWifiInvalid"));
+                }
+            }
+            Target::GuestWifiSettings => {
+                self.open(2);
+                self.section = CONTROL_CENTER_SECTION;
+                self.subpage = Some(Subpage::GuestWifi);
+                self.focus = Target::GuestWifiToggle;
+            }
+            Target::GuestWifiToggle => {
+                self.preferences.guest_wifi = !self.preferences.guest_wifi;
+                return vec![Effect::Save];
+            }
+            Target::GuestWifiSsid => self.open_keyboard(TextField::GuestWifiSsid),
+            Target::GuestWifiPassword => self.open_keyboard(TextField::GuestWifiPassword),
+            Target::GuestWifiClearPassword => {
+                self.preferences.guest_wifi_password.clear();
+                return vec![Effect::Save];
+            }
             Target::Retry => return vec![Effect::Reload],
             Target::DismissNotice => self.notice = None,
             Target::CloseDialog => return self.back(),
@@ -3643,6 +4217,10 @@ impl State {
                 self.overlay = Some(Overlay::TileEditor);
                 self.focus = Target::CloseDialog;
                 self.pressed = None;
+            }
+            Target::TvRemoteToggle => {
+                self.preferences.tv_remote = !self.preferences.tv_remote;
+                return vec![Effect::Save];
             }
             Target::WebAccessToggle => {
                 self.preferences.web_access = !self.preferences.web_access;
@@ -3689,14 +4267,26 @@ impl State {
                     return vec![Effect::Launch(id)];
                 }
             }
-            Target::Filter(index) => {
-                self.filter = if self.filter == index { 0 } else { index };
-                self.set_scroll(0.);
-            }
-            Target::Search => {
-                self.open_keyboard(TextField::Apps);
-            }
             Target::MarketSymbol(kind) => self.open_keyboard(TextField::Market(kind)),
+            Target::StockSearch => self.open_keyboard(TextField::StockSearch),
+            Target::StockResult(symbol) => {
+                if let Some(Subpage::Market(kind)) = self.subpage
+                    && kind.kind() == HomeWidget::Stocks
+                    && self
+                        .stock_search
+                        .results
+                        .iter()
+                        .any(|listing| listing.symbol == symbol)
+                {
+                    self.stock_search = Default::default();
+                    self.focus = Target::MarketSymbol(kind);
+                    let config = crate::markets::settings_mut(&mut self.preferences, kind);
+                    if config.symbol != symbol {
+                        config.symbol = symbol;
+                        return vec![Effect::Save];
+                    }
+                }
+            }
             Target::MarketCurrency => {
                 let kind = if let Some(Subpage::Market(kind)) = self.subpage {
                     kind
@@ -3727,9 +4317,7 @@ impl State {
                 self.focus = Target::Choice(usize::from(
                     self.preferences.weather_settings(self.active_weather).unit == Unit::Fahrenheit,
                 ));
-                if !self.preferences.reduced_motion {
-                    self.panel_started = Some(Instant::now());
-                }
+                self.animate_panel();
             }
             Target::WeatherSize => {
                 if let Some(Overlay::WidgetOptions { cell }) = self.overlay
@@ -3758,9 +4346,7 @@ impl State {
                         .index(),
                 );
                 self.scroll = 0.;
-                if !self.preferences.reduced_motion {
-                    self.panel_started = Some(Instant::now());
-                }
+                self.animate_panel();
             }
             Target::WeatherShowLocation => {
                 self.preferences
@@ -3803,9 +4389,7 @@ impl State {
                 self.subpage = Some(Subpage::DateFormat);
                 self.focus = Target::Choice(self.preferences.date_format.index());
                 self.scroll = 0.;
-                if !self.preferences.reduced_motion {
-                    self.panel_started = Some(Instant::now());
-                }
+                self.animate_panel();
             }
             Target::ClockFormat | Target::ClockTimeFormat => {
                 let format = self.focus == Target::ClockFormat;
@@ -3814,15 +4398,16 @@ impl State {
                 } else {
                     Subpage::TimeFormat
                 });
-                self.focus = Target::Choice(usize::from(if format {
-                    self.preferences.hour_24
+                self.focus = Target::Choice(if format {
+                    crate::model::CLOCK_FORMATS
+                        .iter()
+                        .position(|(value, _)| *value == self.preferences.clock_hour_24)
+                        .unwrap_or_default()
                 } else {
-                    self.preferences.show_seconds
-                }));
+                    usize::from(self.preferences.show_seconds)
+                });
                 self.scroll = 0.;
-                if !self.preferences.reduced_motion {
-                    self.panel_started = Some(Instant::now());
-                }
+                self.animate_panel();
             }
             Target::InputIcon => {
                 if let Some(Subpage::Input(id)) = self.subpage.clone() {
@@ -3838,9 +4423,7 @@ impl State {
                     self.subpage = Some(Subpage::InputIcons(id));
                     self.focus = Target::Choice(selected);
                     self.scroll = 0.;
-                    if !self.preferences.reduced_motion {
-                        self.panel_started = Some(Instant::now());
-                    }
+                    self.animate_panel();
                 }
             }
             Target::InputRename => self.open_keyboard(TextField::InputName),
@@ -3924,6 +4507,7 @@ impl State {
                 }
             }
             Target::ConfigureWidget(widget) => {
+                self.stock_search = Default::default();
                 if self.page != Page::Settings {
                     self.open(2);
                 }
@@ -3961,9 +4545,7 @@ impl State {
                 self.subpage = Some(subpage);
                 self.focus = focus;
                 self.scroll = 0.;
-                if !self.preferences.reduced_motion {
-                    self.panel_started = Some(Instant::now());
-                }
+                self.animate_panel();
             }
             Target::MoveWidget(widget) => {
                 self.overlay = None;
@@ -4086,18 +4668,18 @@ impl State {
             Target::Sidebar(index) => {
                 self.section = index;
                 self.scroll = 0.;
+                self.stock_search = Default::default();
                 self.subpage = None;
                 self.focus = self.section_entry();
             }
             Target::Setting(index) => {
                 match index {
                     WEB_ACCESS_SETTING => {
+                        self.section = CONTROL_CENTER_SECTION;
                         self.subpage = Some(Subpage::WebAccess);
-                        self.focus = Target::WebAccessToggle;
+                        self.focus = Target::WebAccessPair;
                         self.scroll = 0.;
-                        if !self.preferences.reduced_motion {
-                            self.panel_started = Some(Instant::now());
-                        }
+                        self.animate_panel();
                         return vec![];
                     }
                     14 => {
@@ -4130,17 +4712,13 @@ impl State {
                             self.preferences.app_sorting == crate::model::AppSorting::Usage,
                         ));
                         self.scroll = 0.;
-                        if !self.preferences.reduced_motion {
-                            self.panel_started = Some(Instant::now());
-                        }
+                        self.animate_panel();
                         return vec![];
                     }
                     1 => {
                         self.subpage = Some(Subpage::Clock);
                         self.scroll = 0.;
-                        if !self.preferences.reduced_motion {
-                            self.panel_started = Some(Instant::now());
-                        }
+                        self.animate_panel();
                         self.focus = Target::ClockFormat;
                         return vec![];
                     }
@@ -4161,12 +4739,23 @@ impl State {
                     4 => {
                         self.subpage = Some(Subpage::Language);
                         self.focus = Target::Choice(self.preferences.language.index());
-                        if !self.preferences.reduced_motion {
-                            self.panel_started = Some(Instant::now());
-                        }
+                        self.animate_panel();
                         return vec![];
                     }
                     5 => return vec![Effect::Quit],
+                    REMOTE_SHORTCUT_ROW if self.buttons.shortcut_visible() => {
+                        self.subpage = Some(Subpage::RemoteShortcut);
+                        self.focus = Target::Choice(
+                            crate::web_settings::SHORTCUT_OPTIONS
+                                .iter()
+                                .position(|&(key, _)| key == self.shortcut)
+                                .unwrap_or(0),
+                        );
+                        self.scroll = 0.;
+                        self.panel_started = (!self.preferences.reduced_motion).then(Instant::now);
+                        return self.request_shortcut("status");
+                    }
+                    REMOTE_SHORTCUT_ROW => return vec![],
                     TV_INPUT_ROW => return self.toggle_tv_input(),
                     9 => {
                         self.reset_icon_cache = true;
@@ -4176,9 +4765,7 @@ impl State {
                         self.subpage = Some(Subpage::TextRendering);
                         self.focus = Target::Choice(self.preferences.text_rendering.index());
                         self.scroll = 0.;
-                        if !self.preferences.reduced_motion {
-                            self.panel_started = Some(Instant::now());
-                        }
+                        self.animate_panel();
                         return vec![];
                     }
                     _ => return vec![Effect::Reload],
@@ -4246,9 +4833,7 @@ impl State {
                     .copied()
                     .unwrap_or_default();
                 self.subpage = Some(Subpage::Input(id));
-                if !self.preferences.reduced_motion {
-                    self.panel_started = Some(Instant::now());
-                }
+                self.animate_panel();
                 self.focus = Target::Choice(match mode {
                     InputMode::On => 0,
                     InputMode::Off => 1,
@@ -4316,7 +4901,10 @@ impl State {
                         self.preferences.recent_apps_behavior =
                             crate::model::RecentAppsBehavior::ALL[index.min(2)];
                     }
-                    Some(Subpage::ClockFormat) => self.preferences.hour_24 = index == 1,
+                    Some(Subpage::ClockFormat) => {
+                        self.preferences.clock_hour_24 = crate::model::CLOCK_FORMATS[index].0;
+                        self.tv_clock_pending = false;
+                    }
                     Some(Subpage::TimeFormat) => self.preferences.show_seconds = index == 1,
                     Some(Subpage::DateFormat) => {
                         self.preferences.date_format = crate::model::DateFormat::ALL[index.min(3)];
@@ -4354,6 +4942,30 @@ impl State {
                             Language::ALL[index.min(Language::ALL.len() - 1)];
                         self.weather.cancel_search();
                     }
+                    None if self.remote_page() => {
+                        if self
+                            .buttons
+                            .model
+                            .as_ref()
+                            .is_some_and(|m| !m.busy && crate::button_mapper::reset_row(m, index))
+                        {
+                            self.overlay = Some(Overlay::MapperReset { index });
+                            self.focus = Target::CancelDelete;
+                            self.animate_panel();
+                            return vec![];
+                        }
+                        return self.button_input(crate::button_mapper::activate);
+                    }
+                    Some(Subpage::RemoteShortcut) => {
+                        if !self.buttons.shortcut_visible() {
+                            return vec![];
+                        }
+                        let Some(&(key, _)) = crate::web_settings::SHORTCUT_OPTIONS.get(index)
+                        else {
+                            return vec![];
+                        };
+                        return self.request_shortcut(key);
+                    }
                     Some(Subpage::TextRendering) => {
                         let mode = TextRendering::ALL[index.min(TextRendering::ALL.len() - 1)];
                         if mode != self.preferences.text_rendering {
@@ -4370,6 +4982,7 @@ impl State {
                         | Subpage::Weather
                         | Subpage::Shortcuts
                         | Subpage::WebAccess
+                        | Subpage::GuestWifi
                         | Subpage::Attributions,
                     ) => {
                         return vec![];
@@ -4464,9 +5077,6 @@ impl State {
                         );
                     }
                 }
-                if self.filter == 5 && self.hidden_count() == 0 {
-                    self.filter = 0;
-                }
                 self.focus = restore;
                 self.pointer = false;
                 if let Target::App(id) = &self.focus {
@@ -4487,6 +5097,13 @@ impl State {
             }
             Target::CancelDelete => return self.back(),
             Target::ConfirmDelete => {
+                if let Some(Overlay::MapperReset { index }) = self.overlay {
+                    self.back();
+                    if self.buttons.confirm_reset(index) {
+                        return vec![Effect::ButtonMapper(false)];
+                    }
+                    return vec![];
+                }
                 if let Some(Overlay::BackgroundDelete { id, .. }) = self.overlay.clone() {
                     if self.can_delete_background(&id) && self.deleting_wallpaper.is_none() {
                         if crate::wallpapers::valid_id(&id) {
@@ -4513,19 +5130,8 @@ impl State {
             Target::Key(index) => match KEYS[index] {
                 "Space" => self.text(" "),
                 "Delete" => self.delete(),
-                "Clear" => match self.keyboard_field {
-                    TextField::Location => self.weather.edit(String::new()),
-                    TextField::InputName => self.input_name.clear(),
-                    TextField::GreetingName => self.input_name.clear(),
-                    TextField::Market(_) => self.input_name.clear(),
-                    TextField::Apps => self.query.clear(),
-                },
-                "Done" => {
-                    self.overlay = None;
-                    self.panel_started = None;
-                    self.focus = self.keyboard_return();
-                    return self.commit_text_input();
-                }
+                "Clear" => self.set_editing_text(String::new()),
+                "Done" => return self.submit_text_input(),
                 key => self.text(key),
             },
             _ => {}
@@ -4541,6 +5147,11 @@ impl State {
         }
         if let Some(overlay) = self.overlay.take() {
             self.panel_started = None;
+            if let Overlay::MapperReset { index } = overlay {
+                self.focus = Target::Choice(index);
+                self.pressed = None;
+                return vec![];
+            }
             if matches!(overlay, Overlay::UpdateConfirmation { .. }) {
                 self.focus = Target::InstallUpdate;
                 self.pressed = None;
@@ -4563,6 +5174,12 @@ impl State {
                 } else {
                     Target::SettingsMenu
                 };
+                self.pressed = None;
+                return vec![];
+            }
+            if matches!(overlay, Overlay::GuestWifi { .. }) {
+                self.overlay = Some(Overlay::Settings);
+                self.focus = Target::GuestWifiShortcut;
                 self.pressed = None;
                 return vec![];
             }
@@ -4622,6 +5239,12 @@ impl State {
         if self.page == Page::Settings && matches!(self.focus, Target::Sidebar(_)) {
             self.open(0);
             return vec![];
+        }
+        if self.editing_mapper() && self.buttons.nested() {
+            if self.buttons.model.as_ref().is_some_and(|m| !m.busy) {
+                return self.button_input(crate::button_mapper::back);
+            }
+            self.buttons.model = None;
         }
         if self.page == Page::Settings && self.subpage.is_some() {
             self.close_subpage();

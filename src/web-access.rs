@@ -55,9 +55,21 @@ const ADDRESS_CHECK: Duration = Duration::from_secs(30);
 const CONNECTION_LIMIT: usize = 12;
 /// Browsers open at most six connections to one host; one address cannot take every slot.
 const PEER_LIMIT: usize = 6;
+/// How often a waiting live preview asks the launcher whether its screen changed.
+const PREVIEW_CHECK: Duration = Duration::from_millis(100);
+/// A waiting live preview answers "unchanged" after this long, so connections recycle.
+const PREVIEW_WAIT: Duration = Duration::from_secs(20);
 const COOKIE: &str = "luma_device";
 /// The pairing error the TV shows after too many wrong PINs.
 pub const LOCKED: &str = "locked";
+/// A remote button name the page may press: the TV remote's buttons, plus power off.
+fn known_key(key: &str) -> Option<&'static str> {
+    crate::tv_remote::BUTTONS
+        .iter()
+        .map(|(page, _)| *page)
+        .chain(["power"])
+        .find(|known| *known == key)
+}
 const INACTIVITY: u64 = 90 * 24 * 60 * 60;
 // This only limits browser storage. The TV enforces inactivity independently.
 const COOKIE_AGE: u64 = 400 * 24 * 60 * 60;
@@ -87,9 +99,23 @@ struct Connection {
     device: Option<String>,
 }
 
+/// Keep the originating pairing attached through SSAP reconnects and delayed power-off.
+#[derive(Clone)]
+pub struct Grant {
+    shared: Arc<Mutex<Shared>>,
+    epoch: u64,
+    id: String,
+}
+
+impl Grant {
+    pub fn valid(&self) -> bool {
+        self.shared.lock().unwrap().authorized(self.epoch, &self.id)
+    }
+}
+
 struct Delivery {
     event: Event,
-    authorization: Option<(u64, String)>,
+    authorization: Option<Grant>,
 }
 
 impl From<Event> for Delivery {
@@ -113,6 +139,11 @@ pub enum Event {
     /// The complete editable settings after an accepted change.
     Settings(u64, Settings),
     Paired(String),
+    /// Ask SDL for the current safe preview source. An unchanged Luma scene needs no drawing.
+    Preview {
+        known: Option<u64>,
+        reply: mpsc::Sender<Result<Preview, String>>,
+    },
     /// One sheet of app tiles (see `view::app_sheet`), drawn unless `known` is still current.
     AppSheet {
         page: usize,
@@ -131,21 +162,65 @@ pub enum Event {
     },
     /// Removes one of the owner's own photos from the gallery.
     DeletePhoto(String),
-    /// A System action: "refresh", "reset_icons", "update", "tv_input" or "tv_input_status".
+    /// An allowlisted System action from a paired device.
     Action(String),
+    /// A remote button pressed on the page (see `known_key`).
+    Key(&'static str),
+    /// Text for the TV's focused input field, optionally followed by Enter.
+    Text(String, bool),
+    /// A tap on the live picture, in the TV's 1920×1080 coordinates.
+    Tap(f32, f32),
+    /// Opens an app or sends a shortcut tile, like selecting it on Home.
+    Launch(String),
     /// Moves, adds, removes or resets Home widgets.
     Widgets(WidgetChange),
     /// The complete shortcut tile list after a change from the page.
     Tiles(Vec<crate::model::CustomTile>),
     /// A place from the page's search, or `None` to remove the weather location.
     WeatherLocation(HomeWidget, Option<crate::weather::Location>),
+    /// Volume, screen or sleep timer changes from the page, answered with the TV's state.
+    Tv(TvChange, mpsc::Sender<TvAnswer>),
 }
 
-/// A drawn sheet: its fingerprint and, unless unchanged, its pixels.
+/// What the page changes on the TV through its remote interface; all optional, an empty change
+/// only reads the state.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TvChange {
+    pub volume: Option<u8>,
+    /// `false` turns only the picture off.
+    pub screen: Option<bool>,
+    /// Minutes until the TV turns off; 0 cancels the timer.
+    pub sleep: Option<u32>,
+}
+
+/// The launcher's answer to a `TvChange`: the sleep timer it keeps, and the TV's reading once the
+/// remote interface has it (the sender is dropped when the interface is not ready).
+pub struct TvAnswer {
+    pub sleep_left: Option<Duration>,
+    pub reading: mpsc::Receiver<crate::tv_remote::Reading>,
+}
+
+/// The longest sleep timer the page offers, in minutes.
+pub const SLEEP_MAX: u32 = 240;
+
+/// A preview answer: the scene's fingerprint and, unless unchanged, its pixels.
 pub struct Frame {
     pub key: u64,
+    /// Whether Luma is what the TV shows; otherwise the picture is Luma's Home behind an app.
+    pub on_screen: bool,
     pub image: Option<image::RgbaImage>,
 }
+
+/// SDL decides the source and privacy gate. The HTTP worker performs TV capture.
+pub enum Preview {
+    Luma(Frame),
+    Display,
+}
+
+#[cfg(test)]
+#[path = "web-preview-tests.rs"]
+mod preview_tests;
 
 struct Pin {
     code: String,
@@ -155,6 +230,7 @@ struct Pin {
 
 #[derive(Default)]
 struct Shared {
+    stock_search: Option<crate::markets::SearchClient>,
     stop: bool,
     enabled: bool,
     /// Nonzero while the TV shows the pairing dialog; changes for every dialog opened.
@@ -171,6 +247,10 @@ struct Shared {
     epoch: u64,
     uploading: bool,
     catalog: Catalog,
+    /// The last preview, encoded once and served until the scene changes.
+    preview: Option<Picture>,
+    display_attempt: Option<Instant>,
+    display_error: Option<String>,
     /// An arrangement or input change from the page the launcher has not applied yet.
     arranging: bool,
     inputting: bool,
@@ -185,7 +265,12 @@ struct Shared {
 #[derive(Clone)]
 struct Picture {
     key: u64,
+    on_screen: bool,
     jpeg: Arc<Vec<u8>>,
+    /// When the launcher last confirmed this is still the scene.
+    checked: Instant,
+    display: bool,
+    captured: Instant,
 }
 
 pub struct Service {
@@ -208,6 +293,7 @@ impl Service {
         path: PathBuf,
         loopback_only: bool,
         weather: crate::weather_service::Client,
+        stock_search: Option<crate::markets::SearchClient>,
     ) -> Result<Self, String> {
         let weather = Arc::new(weather);
         let language = Arc::new(AtomicUsize::new(0));
@@ -215,6 +301,7 @@ impl Service {
         let devices = load_devices(&path);
         let shared = Arc::new(Mutex::new(Shared {
             devices,
+            stock_search,
             ..Shared::default()
         }));
         let worker_shared = shared.clone();
@@ -274,11 +361,21 @@ impl Service {
         if shared.catalog.system != catalog.system {
             shared.catalog.system = catalog.system.clone();
         }
+        if shared.catalog.tv_remote != catalog.tv_remote {
+            shared.catalog.tv_remote = catalog.tv_remote;
+            shared.preview = None;
+        }
+        if shared.catalog.tv_remote_error != catalog.tv_remote_error {
+            shared.catalog.tv_remote_error = catalog.tv_remote_error.clone();
+        }
         if shared.catalog.widgets != catalog.widgets {
             shared.catalog.widgets = catalog.widgets.clone();
         }
         // A change from the phone stays authoritative until the launcher has applied it.
         if shared.revision == shared.acknowledged && shared.settings != *settings {
+            if shared.settings.tv_remote != settings.tv_remote {
+                shared.preview = None;
+            }
             shared.settings = settings.clone();
         }
         if enabled == self.enabled && pairing == self.pairing {
@@ -288,6 +385,7 @@ impl Service {
         shared.enabled = enabled;
         if !enabled {
             shared.epoch += 1;
+            shared.preview = None;
             shared.disconnect(None, None);
         }
         if pairing != self.pairing {
@@ -352,7 +450,7 @@ impl Service {
     }
 
     // Recheck at the SDL boundary too: a request may already be queued when access ends.
-    pub fn next_event(&self) -> Option<Event> {
+    pub fn next_event(&self) -> Option<(Event, Option<Grant>)> {
         while let Ok(delivery) = self.receiver.try_recv() {
             if let Some(event) = self.accept(delivery) {
                 return Some(event);
@@ -361,11 +459,11 @@ impl Service {
         None
     }
 
-    fn accept(&self, delivery: Delivery) -> Option<Event> {
+    fn accept(&self, delivery: Delivery) -> Option<(Event, Option<Grant>)> {
         let event = delivery.event;
-        if let Some((epoch, id)) = delivery.authorization {
+        if let Some(grant) = &delivery.authorization {
             let mut shared = self.shared.lock().unwrap();
-            if !shared.authorized(epoch, &id) {
+            if !shared.authorized(grant.epoch, &grant.id) {
                 // Release optimistic snapshots so the next sync restores the TV's state.
                 match event {
                     Event::Settings(revision, _) => {
@@ -380,7 +478,7 @@ impl Service {
                 return None;
             }
         }
-        Some(event)
+        Some((event, delivery.authorization))
     }
 }
 
@@ -532,6 +630,7 @@ fn worker(
     let mut busy_until = Instant::now();
     let active = Arc::new(AtomicUsize::new(0));
     let peers: Arc<Mutex<BTreeMap<IpAddr, usize>>> = Arc::default();
+    let capture = Arc::new(Mutex::new(()));
     loop {
         let (stop, enabled, pairing) = {
             let shared = shared.lock().unwrap();
@@ -615,8 +714,8 @@ fn worker(
                     continue;
                 }
                 busy_until = Instant::now() + Duration::from_secs(5);
-                // A place search or photo upload must not hold up saving, so each connection
-                // gets its own thread, a few at a time.
+                // A waiting live preview must not hold up saving, so each connection gets its
+                // own thread, a few at a time.
                 if active.load(Ordering::Acquire) >= CONNECTION_LIMIT
                     || !take_slot(&peers, peer.ip())
                 {
@@ -649,6 +748,7 @@ fn worker(
                     weather: weather.clone(),
                     language: language.clone(),
                     address: *address,
+                    capture: capture.clone(),
                     epoch,
                     peer,
                 };
@@ -719,11 +819,25 @@ struct Context {
     weather: Arc<crate::weather_service::Client>,
     language: Arc<AtomicUsize>,
     address: SocketAddr,
+    /// Held while asking the launcher for a picture: pages waiting at the same time share one
+    /// capture, and an older picture can never replace a newer one.
+    capture: Arc<Mutex<()>>,
     peer: SocketAddr,
     epoch: u64,
 }
 
 impl Context {
+    fn display_authorized(&self) -> bool {
+        let shared = self.shared.lock().unwrap();
+        shared.settings.tv_remote
+            && shared.catalog.tv_remote == crate::tv_remote::Status::Ready
+            && shared
+                .connections
+                .get(&self.peer)
+                .and_then(|connection| connection.device.as_deref())
+                .is_some_and(|id| shared.authorized(self.epoch, id))
+    }
+
     fn send(&self, event: Event) -> Result<(), String> {
         let shared = self.shared.lock().unwrap();
         let id = shared
@@ -731,7 +845,11 @@ impl Context {
             .get(&self.peer)
             .and_then(|c| c.device.clone())
             .ok_or("Device disconnected")?;
-        let authorization = Some((self.epoch, id));
+        let authorization = Some(Grant {
+            shared: self.shared.clone(),
+            epoch: self.epoch,
+            id,
+        });
         drop(shared);
         self.sender
             .send(Delivery {
@@ -905,6 +1023,11 @@ fn serve(stream: &mut TcpStream, context: &Context) -> Result<(), String> {
                     &serde_json::json!({ "error": "Pair this device first.", "pair": true }),
                 );
             };
+            if api == "tv-status" {
+                let status = serde_json::json!({"enabled": shared.settings.tv_remote, "status": shared.catalog.tv_remote, "error": shared.catalog.tv_remote_error});
+                drop(shared);
+                return json(stream, "200 OK", &status);
+            }
             if api == "settings" {
                 let mut body = listing(&shared.settings, &shared.catalog);
                 body["device"] = serde_json::json!(device.name);
@@ -926,7 +1049,7 @@ fn serve(stream: &mut TcpStream, context: &Context) -> Result<(), String> {
                 };
             }
             drop(shared);
-            if api == "apps.jpg" {
+            if matches!(api, "apps.jpg" | "preview.jpg") {
                 let query = request
                     .target
                     .split_once('?')
@@ -936,11 +1059,14 @@ fn serve(stream: &mut TcpStream, context: &Context) -> Result<(), String> {
                         .split('&')
                         .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
                 };
-                let page = value("page")
-                    .and_then(|page| page.parse().ok())
-                    .unwrap_or(0);
                 let known = value("known").and_then(|key| key.parse().ok());
-                return sheet(stream, context, page, known);
+                if api == "apps.jpg" {
+                    let page = value("page")
+                        .and_then(|page| page.parse().ok())
+                        .unwrap_or(0);
+                    return sheet(stream, context, page, known);
+                }
+                return preview(stream, context, &request, known, value("wait") == Some("1"));
             }
             return refuse(stream, context, "404 Not Found", "Not found");
         }
@@ -965,6 +1091,10 @@ fn serve(stream: &mut TcpStream, context: &Context) -> Result<(), String> {
             "/app.js" => (
                 "text/javascript; charset=utf-8",
                 include_bytes!("../assets/web-access/app.js"),
+            ),
+            "/pip.js" => (
+                "text/javascript; charset=utf-8",
+                include_bytes!("../assets/web-access/pip.js"),
             ),
             "/luma-mark.svg" => ("image/svg+xml", include_bytes!("../assets/app-icon.svg")),
             "/manifest.webmanifest" => (
@@ -999,6 +1129,14 @@ fn serve(stream: &mut TcpStream, context: &Context) -> Result<(), String> {
             "/icon/eye-off.svg" => (
                 "image/svg+xml",
                 include_bytes!("../assets/ui-icons/eye-off.svg"),
+            ),
+            "/icon/remote-control.svg" => (
+                "image/svg+xml",
+                include_bytes!("../assets/ui-icons/remote-control.svg"),
+            ),
+            "/icon/house.svg" => (
+                "image/svg+xml",
+                include_bytes!("../assets/web-access/house.svg"),
             ),
             "/icon/left.svg" => (
                 "image/svg+xml",
@@ -1058,7 +1196,13 @@ fn serve(stream: &mut TcpStream, context: &Context) -> Result<(), String> {
         context.shared.lock().unwrap().uploading = false;
         return result;
     }
-    if request.length > MAX_BODY {
+    // A 4 KiB text edit may expand sixfold through JSON escaping.
+    let limit = if route == "/api/action" {
+        6 * 4096 + 128
+    } else {
+        MAX_BODY
+    };
+    if request.length > limit {
         drop(reader);
         return refuse(
             stream,
@@ -1079,17 +1223,206 @@ fn serve(stream: &mut TcpStream, context: &Context) -> Result<(), String> {
         "/api/settings" => save(stream, context, &request, &body),
         "/api/apps" => arrange(stream, context, &request, &body),
         "/api/inputs" => change_input(stream, context, &request, &body),
+        "/api/stocks" => search_stocks(stream, context, &request, &body),
         "/api/places" => search_places(stream, context, &request, &body),
         "/api/location" => choose_place(stream, context, &request, &body),
         "/api/photo/delete" => delete_photo(stream, context, &request, &body),
         "/api/action" => system_action(stream, context, &request, &body),
         "/api/widgets" => change_widgets(stream, context, &request, &body),
+        "/api/key" | "/api/tap" | "/api/launch" => remote(stream, context, &request, &route, &body),
+        "/api/text" => send_text(stream, context, &request, &body),
+        "/api/tv" => tv_state(stream, context, &request, &body),
         "/api/tiles/save" | "/api/tiles/remove" | "/api/tiles/send" => {
             edit_tile(stream, context, &request, &route, &body)
         }
         "/api/forget" => forget(stream, context, &request),
         _ => refuse(stream, context, "404 Not Found", "Not found"),
     }
+}
+
+/// The launcher's current picture, asking it at most every `PREVIEW_CHECK` however many pages
+/// wait. An unchanged scene is confirmed without drawing; a changed one is encoded here, off the
+/// launcher's thread.
+fn picture(context: &Context) -> Result<Picture, String> {
+    picture_with(context, crate::platform::capture_display)
+}
+
+fn picture_with(
+    context: &Context,
+    capture: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<Picture, String> {
+    if !context.display_authorized() {
+        let mut shared = context.shared.lock().unwrap();
+        if shared
+            .preview
+            .as_ref()
+            .is_some_and(|picture| picture.display)
+        {
+            shared.preview = None;
+        }
+    }
+    let fresh = |cached: &Option<Picture>| {
+        cached
+            .as_ref()
+            .filter(|p| p.checked.elapsed() < PREVIEW_CHECK)
+            .cloned()
+    };
+    if let Some(picture) = fresh(&context.shared.lock().unwrap().preview) {
+        return Ok(picture);
+    }
+    // Another page may have refreshed the picture while this one waited for its turn.
+    let _turn = context.capture.lock().unwrap();
+    let cached = context.shared.lock().unwrap().preview.clone();
+    if let Some(picture) = fresh(&cached) {
+        return Ok(picture);
+    }
+    let source = preview_source(context, cached.as_ref().map(|picture| picture.key))?;
+    let frame = match source {
+        Preview::Luma(frame) => frame,
+        Preview::Display => {
+            if !context.display_authorized() {
+                return Err("Full Control is not ready".into());
+            }
+            // Confirm the source on SDL at PREVIEW_CHECK cadence, but capture at most once
+            // per second across all clients. No continuous work when nobody is watching.
+            if let Some(picture) = &cached
+                && picture.display
+                && picture.captured.elapsed() < Duration::from_secs(1)
+            {
+                let picture = Picture {
+                    checked: Instant::now(),
+                    ..picture.clone()
+                };
+                context.shared.lock().unwrap().preview = Some(picture.clone());
+                return Ok(picture);
+            }
+            {
+                let mut shared = context.shared.lock().unwrap();
+                if shared
+                    .display_attempt
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+                {
+                    return Err(shared
+                        .display_error
+                        .clone()
+                        .unwrap_or_else(|| "Display capture retrying".into()));
+                }
+                shared.display_attempt = Some(Instant::now());
+            }
+            let jpeg = match capture() {
+                Ok(jpeg) => {
+                    context.shared.lock().unwrap().display_error = None;
+                    jpeg
+                }
+                Err(error) => {
+                    let error: String = error
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(1024)
+                        .collect();
+                    context.shared.lock().unwrap().display_error = Some(error.clone());
+                    return Err(error);
+                }
+            };
+            // A private Luma page, app transition or Full Control change during capture
+            // invalidates its pixels. The delivery rechecks the paired device's grant too.
+            match preview_source(context, None)? {
+                Preview::Luma(frame) => frame,
+                Preview::Display => {
+                    if !context.display_authorized() {
+                        return Err("Full Control is not ready".into());
+                    }
+                    use std::hash::{Hash, Hasher};
+                    let mut hash = std::collections::hash_map::DefaultHasher::new();
+                    "display".hash(&mut hash);
+                    jpeg.hash(&mut hash);
+                    let picture = Picture {
+                        key: hash.finish(),
+                        on_screen: false,
+                        display: true,
+                        jpeg: Arc::new(jpeg),
+                        checked: Instant::now(),
+                        captured: Instant::now(),
+                    };
+                    context.shared.lock().unwrap().preview = Some(picture.clone());
+                    return Ok(picture);
+                }
+            }
+        }
+    };
+    let picture = match (frame.image, cached) {
+        (Some(image), _) => {
+            let jpeg = Arc::new(encode(&image)?);
+            Picture {
+                key: frame.key,
+                on_screen: frame.on_screen,
+                jpeg,
+                checked: Instant::now(),
+                display: false,
+                captured: Instant::now(),
+            }
+        }
+        (None, Some(picture)) if !picture.display && picture.key == frame.key => Picture {
+            checked: Instant::now(),
+            ..picture
+        },
+        (None, _) => return Err("Try again".into()),
+    };
+    context.shared.lock().unwrap().preview = Some(picture.clone());
+    Ok(picture)
+}
+
+fn preview_source(context: &Context, known: Option<u64>) -> Result<Preview, String> {
+    let (reply, answer) = mpsc::channel();
+    let request = Event::Preview { known, reply };
+    context.send(request)?;
+    answer
+        .recv_timeout(Duration::from_secs(6))
+        .map_err(|_| "The TV is busy".to_owned())?
+}
+
+/// Draws or confirms one sheet during this connection's capture turn.
+fn sheet_picture(context: &Context, page: usize) -> Result<Picture, (&'static str, String)> {
+    let busy = |error: &str| ("503 Service Unavailable", error.to_owned());
+    let _turn = context.capture.lock().unwrap();
+    let cached = context.shared.lock().unwrap().sheets.get(&page).cloned();
+    let (reply, answer) = mpsc::channel();
+    let request = Event::AppSheet {
+        page,
+        known: cached.as_ref().map(|picture| picture.key),
+        reply,
+    };
+    context
+        .send(request)
+        .map_err(|_| busy("Launcher stopped"))?;
+    let frame = match answer.recv_timeout(Duration::from_secs(6)) {
+        Ok(Ok(frame)) => frame,
+        Ok(Err(error)) => {
+            // A page past the last app (the list got shorter) is not kept.
+            context.shared.lock().unwrap().sheets.remove(&page);
+            return Err(("404 Not Found", error));
+        }
+        Err(_) => return Err(busy("The TV is busy")),
+    };
+    let picture = match (frame.image, cached) {
+        (Some(image), _) => Picture {
+            key: frame.key,
+            on_screen: true,
+            jpeg: Arc::new(encode(&image).map_err(|error| busy(&error))?),
+            checked: Instant::now(),
+            display: false,
+            captured: Instant::now(),
+        },
+        (None, Some(picture)) if picture.key == frame.key => picture,
+        (None, _) => return Err(busy("Try again")),
+    };
+    context
+        .shared
+        .lock()
+        .unwrap()
+        .sheets
+        .insert(page, picture.clone());
+    Ok(picture)
 }
 
 /// One sheet of app tiles, cached until the launcher's tiles change (icons load in the
@@ -1100,44 +1433,11 @@ fn sheet(
     page: usize,
     shown: Option<u64>,
 ) -> Result<(), String> {
-    let cached = context.shared.lock().unwrap().sheets.get(&page).cloned();
-    let (reply, answer) = mpsc::channel();
-    let request = Event::AppSheet {
-        page,
-        known: cached.as_ref().map(|picture| picture.key),
-        reply,
+    // The page is answered after the capture turn is given back.
+    let picture = match sheet_picture(context, page) {
+        Ok(picture) => picture,
+        Err((status, error)) => return refuse(stream, context, status, &error),
     };
-    if context.send(request).is_err() {
-        return refuse(
-            stream,
-            context,
-            "503 Service Unavailable",
-            "Launcher stopped",
-        );
-    }
-    let frame = match answer.recv_timeout(Duration::from_secs(6)) {
-        Ok(Ok(frame)) => frame,
-        Ok(Err(error)) => {
-            // A page past the last app (the list got shorter) is not kept.
-            context.shared.lock().unwrap().sheets.remove(&page);
-            return refuse(stream, context, "404 Not Found", &error);
-        }
-        Err(_) => return refuse(stream, context, "503 Service Unavailable", "The TV is busy"),
-    };
-    let picture = match (frame.image, cached) {
-        (Some(image), _) => Picture {
-            key: frame.key,
-            jpeg: Arc::new(encode(&image)?),
-        },
-        (None, Some(picture)) if picture.key == frame.key => picture,
-        (None, _) => return refuse(stream, context, "503 Service Unavailable", "Try again"),
-    };
-    context
-        .shared
-        .lock()
-        .unwrap()
-        .sheets
-        .insert(page, picture.clone());
     if shown == Some(picture.key) {
         return response_with(stream, "204 No Content", "image/jpeg", "", b"");
     }
@@ -1167,12 +1467,7 @@ fn arrange(
     };
     let Ok(mut next) = serde_json::from_slice::<Arrangement>(body) else {
         drop(shared);
-        return refuse(
-            stream,
-            context,
-            "422 Unprocessable Content",
-            "Reload the page.",
-        );
+        return reload_required(stream, context);
     };
     // Show the page what the launcher will keep: known apps, favorites never hidden.
     let known = |id: &String| shared.catalog.library.apps.iter().any(|app| &app.id == id);
@@ -1206,12 +1501,7 @@ fn change_input(
     };
     let Ok(mut change) = serde_json::from_slice::<InputChange>(body) else {
         drop(shared);
-        return refuse(
-            stream,
-            context,
-            "422 Unprocessable Content",
-            "Reload the page.",
-        );
+        return reload_required(stream, context);
     };
     change.name = crate::model::clean_input_name(&change.name);
     let known_icon = change.icon.is_empty()
@@ -1226,12 +1516,7 @@ fn change_input(
         .filter(|_| known_icon)
     else {
         drop(shared);
-        return refuse(
-            stream,
-            context,
-            "422 Unprocessable Content",
-            "Reload the page.",
-        );
+        return reload_required(stream, context);
     };
     input.name = change.name.clone();
     input.mode = change.mode;
@@ -1269,6 +1554,15 @@ fn translate(language: crate::i18n::Language, message: &str) -> String {
         _ => return message.to_owned(),
     };
     language.t(key).to_owned()
+}
+
+fn reload_required(stream: &mut TcpStream, context: &Context) -> Result<(), String> {
+    refuse(
+        stream,
+        context,
+        "422 Unprocessable Content",
+        "Reload the page.",
+    )
 }
 
 /// An error response in the TV's language where the page can show it to a person.
@@ -1309,6 +1603,53 @@ fn reply_listing(
     json(stream, "200 OK", &reply)
 }
 
+/// Remote control inside Luma: buttons, taps on the live picture and opening apps. Answers
+/// at once; the live picture shows the result.
+fn remote(
+    stream: &mut TcpStream,
+    context: &Context,
+    request: &Request,
+    route: &str,
+    body: &[u8],
+) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Remote {
+        key: Option<String>,
+        x: Option<f32>,
+        y: Option<f32>,
+        id: Option<String>,
+    }
+    if device(request, &context.shared.lock().unwrap()).is_none() {
+        return unpaired(stream, context);
+    }
+    let Ok(remote) = serde_json::from_slice::<Remote>(body) else {
+        return reload_required(stream, context);
+    };
+    let event = match route {
+        "/api/key" => remote.key.and_then(|key| known_key(&key)).map(Event::Key),
+        "/api/tap" => match (remote.x, remote.y) {
+            (Some(x), Some(y)) if (0. ..=1920.).contains(&x) && (0. ..=1080.).contains(&y) => {
+                Some(Event::Tap(x, y))
+            }
+            _ => None,
+        },
+        "/api/launch" => remote
+            .id
+            .filter(|id| {
+                let shared = context.shared.lock().unwrap();
+                shared.catalog.library.apps.iter().any(|app| &app.id == id)
+                    || shared.catalog.inputs.iter().any(|input| &input.id == id)
+            })
+            .map(Event::Launch),
+        _ => None,
+    };
+    let Some(event) = event else {
+        return reload_required(stream, context);
+    };
+    context.send(event)?;
+    json(stream, "200 OK", &serde_json::json!({}))
+}
+
 /// A Home widget layout change; the launcher applies the TV's placement rules, and the reply
 /// shows the layout it kept.
 fn change_widgets(
@@ -1326,12 +1667,7 @@ fn change_widgets(
         shared.catalog.widgets.clone()
     };
     let Ok(change) = serde_json::from_slice::<WidgetChange>(body) else {
-        return refuse(
-            stream,
-            context,
-            "422 Unprocessable Content",
-            "Reload the page.",
-        );
+        return reload_required(stream, context);
     };
     if let WidgetChange::Market { widget, symbol, .. } = &change
         && crate::markets::normalize_symbol(*widget, symbol).is_none()
@@ -1352,7 +1688,104 @@ fn change_widgets(
     reply_listing(stream, context, request, serde_json::json!({}))
 }
 
-/// Runs a System action on the TV, like pressing the same row in Settings › System.
+/// Volume, picture and sleep timer through the TV's remote interface, and their current state.
+fn tv_state(
+    stream: &mut TcpStream,
+    context: &Context,
+    request: &Request,
+    body: &[u8],
+) -> Result<(), String> {
+    if device(request, &context.shared.lock().unwrap()).is_none() {
+        return unpaired(stream, context);
+    }
+    let change = match serde_json::from_slice::<TvChange>(body) {
+        Ok(change)
+            if change.volume.is_none_or(|v| v <= 100)
+                && change.sleep.is_none_or(|minutes| minutes <= SLEEP_MAX) =>
+        {
+            change
+        }
+        _ => {
+            return reload_required(stream, context);
+        }
+    };
+    let (reply, answer) = mpsc::channel();
+    context.send(Event::Tv(change, reply))?;
+    let Ok(answer) = answer.recv_timeout(Duration::from_secs(3)) else {
+        return json(stream, "200 OK", &serde_json::json!({ "reading": null }));
+    };
+    // The TV answers within a few hundred milliseconds; a missing reading only hides the slider.
+    let reading = answer.reading.recv_timeout(Duration::from_secs(4)).ok();
+    json(
+        stream,
+        "200 OK",
+        &serde_json::json!({
+            "reading": reading,
+            "sleepLeft": answer.sleep_left.map(|left| left.as_secs()),
+        }),
+    )
+}
+
+/// Text typed on the phone for the input field that has focus on the TV.
+fn send_text(
+    stream: &mut TcpStream,
+    context: &Context,
+    request: &Request,
+    body: &[u8],
+) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Text {
+        text: String,
+        #[serde(default)]
+        enter: bool,
+    }
+    if device(request, &context.shared.lock().unwrap()).is_none() {
+        return unpaired(stream, context);
+    }
+    let Ok(Text { text, enter }) = serde_json::from_slice::<Text>(body) else {
+        return reload_required(stream, context);
+    };
+    let text: String = text.chars().filter(|c| !c.is_control()).take(500).collect();
+    context.send(Event::Text(text, enter))?;
+    json(stream, "200 OK", &serde_json::json!({}))
+}
+
+fn valid_system_action(action: &str, shortcut_visible: bool) -> bool {
+    crate::button_mapper::valid(action)
+        || matches!(
+            action,
+            "refresh" | "reset_icons" | "update" | "tv_input" | "tv_input_status"
+        )
+        || shortcut_visible
+            && action.strip_prefix("shortcut_").is_some_and(|button| {
+                button == "status"
+                    || crate::web_settings::SHORTCUT_OPTIONS
+                        .iter()
+                        .any(|&(key, _)| key == button)
+            })
+}
+
+#[test]
+fn shortcut_actions_accept_only_status_and_picker_options() {
+    assert!(valid_system_action("shortcut_status", true));
+    assert!(!valid_system_action("shortcut_status", false));
+    assert!(!valid_system_action("shortcut_red", false));
+    assert!(!valid_system_action("mapper_pause-python", true));
+    for (key, _) in crate::web_settings::SHORTCUT_OPTIONS {
+        assert!(valid_system_action(&format!("shortcut_{key}"), true));
+    }
+    for action in [
+        "shortcut_",
+        "shortcut_back",
+        "shortcut_busy",
+        "shortcut_conflict",
+        "shortcut_off extra",
+        "shortcut_red/blue",
+    ] {
+        assert!(!valid_system_action(action, true));
+    }
+}
+
 fn system_action(
     stream: &mut TcpStream,
     context: &Context,
@@ -1367,23 +1800,13 @@ fn system_action(
         return unpaired(stream, context);
     }
     let Ok(Action { action }) = serde_json::from_slice::<Action>(body) else {
-        return refuse(
-            stream,
-            context,
-            "422 Unprocessable Content",
-            "Reload the page.",
-        );
+        return reload_required(stream, context);
     };
-    if !matches!(
-        action.as_str(),
-        "refresh" | "reset_icons" | "update" | "tv_input" | "tv_input_status"
+    if !valid_system_action(
+        &action,
+        context.shared.lock().unwrap().catalog.system.button_mapper["shortcut"] == true,
     ) {
-        return refuse(
-            stream,
-            context,
-            "422 Unprocessable Content",
-            "Reload the page.",
-        );
+        return reload_required(stream, context);
     }
     context.send(Event::Action(action))?;
     // Give the launcher a moment so the reply already shows the started action.
@@ -1447,12 +1870,7 @@ fn delete_photo(
         id: String,
     }
     let Ok(Delete { id }) = serde_json::from_slice::<Delete>(body) else {
-        return refuse(
-            stream,
-            context,
-            "422 Unprocessable Content",
-            "Reload the page.",
-        );
+        return reload_required(stream, context);
     };
     {
         let shared = context.shared.lock().unwrap();
@@ -1464,12 +1882,7 @@ fn delete_photo(
         let known = shared.catalog.backgrounds.iter().any(|item| item.id == id);
         if !crate::wallpapers::valid_id(&id) || !known || shared.settings.background == id {
             drop(shared);
-            return refuse(
-                stream,
-                context,
-                "422 Unprocessable Content",
-                "Reload the page.",
-            );
+            return reload_required(stream, context);
         }
     }
     context.send(Event::DeletePhoto(id.clone()))?;
@@ -1494,12 +1907,7 @@ fn edit_tile(
     };
     let Ok(mut edit) = serde_json::from_slice::<crate::tile_editor::Edit>(body) else {
         drop(shared);
-        return refuse(
-            stream,
-            context,
-            "422 Unprocessable Content",
-            "Reload the page.",
-        );
+        return reload_required(stream, context);
     };
     // Blank means keep the existing secret. Never round-trip the stored URL to the browser.
     if edit.url.is_empty()
@@ -1549,6 +1957,53 @@ fn edit_tile(
     json(stream, "200 OK", &reply)
 }
 
+// Read-only lookup. Selection still goes through the normal widget checks.
+fn search_stocks(
+    stream: &mut TcpStream,
+    context: &Context,
+    request: &Request,
+    body: &[u8],
+) -> Result<(), String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Search {
+        query: String,
+    }
+    let (client, language) = {
+        let shared = context.shared.lock().unwrap();
+        if device(request, &shared).is_none() {
+            drop(shared);
+            return unpaired(stream, context);
+        }
+        (shared.stock_search.clone(), shared.settings.language)
+    };
+    let Ok(search) = serde_json::from_slice::<Search>(body) else {
+        return refuse(
+            stream,
+            context,
+            "422 Unprocessable Content",
+            "Reload the page.",
+        );
+    };
+    if !crate::markets::valid_stock_query(&search.query) {
+        return refuse(
+            stream,
+            context,
+            "422 Unprocessable Content",
+            language.t("stockSearch"),
+        );
+    }
+    match client.and_then(|client| client.lookup(&search.query)) {
+        Some(results) => json(stream, "200 OK", &serde_json::json!({"results":results})),
+        None => refuse(
+            stream,
+            context,
+            "502 Bad Gateway",
+            language.t("stockSearchFailed"),
+        ),
+    }
+}
+
 /// Looks up places for the weather location, on this connection's thread.
 fn search_places(
     stream: &mut TcpStream,
@@ -1569,12 +2024,7 @@ fn search_places(
         (device.id.clone(), shared.settings.language)
     };
     let Ok(search) = serde_json::from_slice::<Search>(body) else {
-        return refuse(
-            stream,
-            context,
-            "422 Unprocessable Content",
-            "Reload the page.",
-        );
+        return reload_required(stream, context);
     };
     if search.query.trim().chars().count() < 2 {
         return refuse(
@@ -1637,12 +2087,7 @@ fn choose_place(
     };
     let Ok(choice) = serde_json::from_slice::<Choice>(body) else {
         drop(shared);
-        return refuse(
-            stream,
-            context,
-            "422 Unprocessable Content",
-            "Reload the page.",
-        );
+        return reload_required(stream, context);
     };
     let place = match choice.index {
         Some(index) => match shared.places.get(&id).and_then(|places| places.get(index)) {
@@ -1670,6 +2115,73 @@ fn choose_place(
     json(stream, "200 OK", &reply)
 }
 
+/// Luma's screen for the page. The page passes the fingerprint it shows; with `wait` the request
+/// is held until the screen changes (long polling), so changes arrive as soon as they are drawn.
+fn preview(
+    stream: &mut TcpStream,
+    context: &Context,
+    request: &Request,
+    shown: Option<u64>,
+    wait: bool,
+) -> Result<(), String> {
+    let deadline = Instant::now() + PREVIEW_WAIT;
+    let picture = loop {
+        if device(request, &context.shared.lock().unwrap()).is_none() {
+            return unpaired(stream, context);
+        }
+        let picture = match picture(context) {
+            Ok(picture) => picture,
+            Err(error) => return refuse(stream, context, "503 Service Unavailable", &error),
+        };
+        // A device removed on the TV while its page waits gets no further pictures.
+        if device(request, &context.shared.lock().unwrap()).is_none() {
+            return unpaired(stream, context);
+        }
+        if picture.display && !context.display_authorized() {
+            return refuse(
+                stream,
+                context,
+                "503 Service Unavailable",
+                "Full Control is not ready",
+            );
+        }
+        if Some(picture.key) != shown {
+            break picture;
+        }
+        if !wait || Instant::now() >= deadline {
+            return response_with(stream, "204 No Content", "image/jpeg", "", b"");
+        }
+        thread::sleep(PREVIEW_CHECK);
+    };
+    response_with(
+        stream,
+        "200 OK",
+        "image/jpeg",
+        &format!(
+            "X-Luma-Frame: {}\r\nX-Luma-On-Screen: {}\r\nX-Luma-Display: {}\r\n",
+            picture.key, picture.on_screen, picture.display
+        ),
+        &picture.jpeg,
+    )
+}
+
+#[cfg(feature = "fast-preview")]
+fn encode(image: &image::RgbaImage) -> Result<Vec<u8>, String> {
+    let (width, height) = image.dimensions();
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 75)
+        .encode(
+            image.as_raw(),
+            u16::try_from(width).map_err(|e| e.to_string())?,
+            u16::try_from(height).map_err(|e| e.to_string())?,
+            jpeg_encoder::ColorType::Rgba,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(jpeg)
+}
+
+/// Without the extra crate: image's own encoder, slower on the TV but no new dependency.
+#[cfg(not(feature = "fast-preview"))]
 fn encode(image: &image::RgbaImage) -> Result<Vec<u8>, String> {
     let rgb = image::DynamicImage::ImageRgba8(image.clone()).into_rgb8();
     let mut jpeg = Vec::new();
@@ -1806,7 +2318,7 @@ fn save(
             &serde_json::json!({ "error": "This device was removed on the TV. Pair it again.", "pair": true }),
         );
     };
-    let Ok(next) = serde_json::from_slice::<Settings>(body).map(Settings::cleaned) else {
+    let Ok(mut next) = serde_json::from_slice::<Settings>(body).map(Settings::cleaned) else {
         drop(shared);
         return refuse(
             stream,
@@ -1815,6 +2327,22 @@ fn save(
             "These settings are not valid. Reload the page.",
         );
     };
+    // A cached page's old boolean default must not pin an automatic clock.
+    if request.target != "/api/settings?change=hour_24" {
+        next.hour_24 = shared.settings.hour_24;
+    }
+    // Saving a stale settings snapshot must not re-enable whole-TV control.
+    if request.target != "/api/settings?change=tv_remote" {
+        next.tv_remote = shared.settings.tv_remote;
+    }
+    // Control Center switches are also explicit changes. Old pages omit these fields,
+    // and stale snapshots must not undo changes made on the TV or another browser.
+    if request.target != "/api/settings?change=web_access" {
+        next.web_access = shared.settings.web_access;
+    }
+    if request.target != "/api/settings?change=guest_wifi" {
+        next.guest_wifi = shared.settings.guest_wifi;
+    }
     let event = (next != shared.settings).then(|| {
         shared.settings = next.clone();
         shared.revision += 1;
