@@ -526,20 +526,26 @@ try {
   const conflict = await scenario('remote-conflict', remoteButton, [], 90, {
     LUMA_TEST_MAPPER: 'native',
   });
-  const conflictRows = [
-    'Magic Mapper detected',
-    'Please uninstall, then come back and disable below',
-    'Disable mapper',
-    'Check again',
-  ];
-  assert.deepEqual(
-    conflict.ui_text.filter((line) => conflictRows.includes(line)),
-    conflictRows,
+  assert.ok(conflict.ui_text.includes('Magic Mapper is installed'));
+  assert.ok(
+    conflict.ui_text.includes("Uninstall Magic Mapper to use Luma's built-in button mapping."),
   );
+  assert.ok(conflict.ui_text.includes('Check again'));
+  assert.ok(!conflict.ui_text.includes('Disable mapper'));
+  assert.ok(!conflict.ui_text.includes('Disable at startup'));
+  const leftover = await scenario('remote-startup', remoteButton, [], 90, {
+    LUMA_TEST_MAPPER: 'blocked',
+  });
+  assert.ok(leftover.ui_text.includes('Previous mapper startup detected'));
+  assert.ok(leftover.ui_text.includes('Disable at startup'));
+  assert.ok(!leftover.ui_text.includes('Check again'));
   const paused = await scenario('remote-paused', `${remoteButton},enter,down,enter`, [], 110, {
     LUMA_TEST_MAPPER: 'inputhook',
   });
+  assert.ok(paused.ui_text.includes('Restart your TV'));
+  assert.ok(paused.ui_text.includes('Check again'));
   assert.ok(paused.ui_text.includes('Restore at startup'));
+  assert.deepEqual(paused.focus, { Choice: 1 });
   assert.ok(paused.ui_text.some((line) => line.includes('Fully restart')));
   const inactive = await scenario('remote-inactive', remoteButton, [], 90, {
     LUMA_TEST_MAPPER: 'inactive',
@@ -552,8 +558,10 @@ try {
   const mapper = await scenario('button-mapper', running);
   assert.ok(mapper.ui_text.includes('Open Luma with'));
   assert.deepEqual(
-    mapper.ui_text.filter((line) => ['Open Luma with', 'Map Button', 'Settings'].includes(line)),
-    ['Open Luma with', 'Map Button', 'Settings'],
+    mapper.ui_text.filter((line) =>
+      ['Open Luma with', 'Map button', 'Choose by name', 'Settings'].includes(line),
+    ),
+    ['Open Luma with', 'Map button', 'Settings'],
   );
   assert.ok(!mapper.ui_text.includes('Button Mapper'));
   const remotePicker = await scenario('remote-button', `${running},right,down,enter`);
@@ -567,7 +575,7 @@ try {
   const nested = await scenario('button-mapper-navigation', `${buttonMapper},down,right,left`);
   assert.equal(nested.subpage, null);
   assert.deepEqual(nested.focus, { Choice: 0 });
-  assert.ok(nested.ui_text.includes('Map Button'));
+  assert.ok(nested.ui_text.includes('Map button'));
   const mapperSettings = buttonMapper + ',down,right';
   const pointer = await scenario('mapper-pointer', mapperSettings + ',enter', [], 150);
   assert.ok(pointer.ui_text.includes('Magic Remote pointer'));
@@ -577,7 +585,7 @@ try {
   assert.ok(!pointer.ui_text.includes('Settings'));
   const backup = await scenario(
     'mapper-backup',
-    mapperSettings + ',down,down,down,down,down,right,enter,down,enter',
+    mapperSettings + ',down,down,down,right,enter,down,enter',
     [],
     180,
   );
@@ -586,17 +594,38 @@ try {
   assert.deepEqual(backup.focus, { Choice: 1 });
   const waiting = await scenario('button-mapper-listening', `${buttonMapper},enter`);
   assert.ok(waiting.ui_text.includes('Press a button to continue'));
+  assert.ok(waiting.ui_text.includes('OK · Choose by name'));
   assert.ok(!waiting.ui_text.includes('Close'));
   assert.ok(!waiting.ui_text.includes('Red'));
   const blue = await scenario('button-mapper-blue', `${buttonMapper},enter,button:blue`);
   assert.ok(blue.ui_text.some((line) => line.includes('401')));
   assert.ok(blue.ui_text.some((line) => line.includes('Blue')));
-  assert.ok(blue.ui_text.includes('Basic'));
-  assert.ok(blue.ui_text.includes('Open apps, play media or remap buttons'));
-  assert.ok(blue.ui_text.includes('Press twice within 0.3 seconds'));
+  assert.ok(blue.ui_text.includes('Single press'));
+  assert.equal(blue.ui_text.filter((line) => line === 'Not set').length, 3);
+  const picker = await scenario('mapper-actions', `${buttonMapper},enter,button:blue,right`);
+  assert.ok(!picker.ui_text.includes('Basic'));
+  assert.ok(picker.ui_text.includes('Open an app'));
+  assert.ok(picker.ui_text.includes('Devices & automation'));
+  assert.ok(picker.ui_text.includes('Advanced'));
+  assert.ok(!picker.ui_text.includes('Open an app with parameters'));
+  const launchEditor = await scenario(
+    'mapper-launch-parameters',
+    `${buttonMapper},enter,button:blue,right,down,down,down,down,down,down,right,right,right`,
+    [],
+    160,
+  );
+  for (const label of ['Launch parameters (JSON)', 'Save action', 'Test action'])
+    assert.ok(launchEditor.ui_text.includes(label));
+  const save = `${buttonMapper},enter,button:blue,right,right,enter`;
+  const mapperSaved = await scenario('mapper-app', save, [], 150);
+  assert.ok(mapperSaved.ui_text.includes('Undo · Blue'));
+  assert.ok(mapperSaved.ui_text.some((line) => line.startsWith('Opens ')));
+  const undone = await scenario('mapper-undo', save + ',up,enter', [], 170);
+  assert.ok(!undone.ui_text.includes('Blue'));
+  assert.ok(!undone.ui_text.includes('Undo · Blue'));
   const copy = await scenario(
     'button-mapper-copy',
-    `${buttonMapper},enter,button:red,right,right,down,down,right,enter,button:green`,
+    `${buttonMapper},enter,button:red,right,down,right,enter,button:green`,
     [],
     150,
   );
@@ -604,7 +633,7 @@ try {
   assert.ok(copy.ui_text.includes('Acts like Green'));
   const mapped = await scenario(
     'button-mapper-existing',
-    `${buttonMapper},enter,button:red,right,right,down,down,right,enter,button:green,right`,
+    `${buttonMapper},enter,button:red,right,down,right,enter,button:green,right`,
     [],
     160,
   );
@@ -622,6 +651,23 @@ try {
     ['Single press', 'Long press', 'Double press', 'App rules', 'Restore default action'],
   );
   assert.equal(mapped.ui_text.filter((line) => line === 'Acts like Green').length, 1);
+  const ruleApps = buttonMapper + ',enter,button:blue' + ',down'.repeat(6) + ',right,right';
+  const search = ruleApps + ',up,type:NeTf,click:1480:725';
+  const matches = await scenario('mapper-search', search, [], 155);
+  assert.ok(matches.ui_text.includes('Netflix'));
+  assert.ok(!matches.ui_text.includes('Apple TV'));
+  const emptyApps = await scenario(
+    'mapper-empty',
+    ruleApps + ',up,type:qzx,click:1480:725',
+    [],
+    155,
+  );
+  assert.equal(emptyApps.focus, 'MapperSearch');
+  assert.ok(emptyApps.ui_text.includes('No matching apps'));
+  const returned = await scenario('mapper-return', search + ',enter,back', [], 165);
+  assert.ok(returned.ui_text.includes('Search apps · NeTf'));
+  assert.deepEqual(returned.focus, { Choice: 0 });
+
   const quitRow = `${systemPage},down,down,down,down,down`;
   const system = await scenario('system-settings', quitRow);
   assert.ok(!system.ui_text.includes('Open Luma with'));
@@ -728,7 +774,7 @@ try {
     preferences,
     JSON.stringify({
       ...beforeShortcut,
-      custom_tiles: [
+      endpoints: [
         {
           id: 'custom.sandmann',
           title: 'Sandmann',
@@ -743,7 +789,7 @@ try {
   const shortcut = await scenario('shortcut-settings', shortcutsPage);
   assert.equal(shortcut.focus, 'TileEditor');
   assert.equal(shortcut.subpage, 'Shortcuts');
-  assert.deepEqual(shortcut.preferences.custom_tiles, [
+  assert.deepEqual(shortcut.preferences.endpoints, [
     {
       id: 'custom.sandmann',
       title: 'Sandmann',
@@ -751,7 +797,11 @@ try {
       method: 'POST',
     },
   ]);
-  assert.ok(shortcut.preferences.favorites.includes('custom.sandmann'));
+  assert.ok(!shortcut.preferences.favorites.includes('custom.sandmann'));
+  assert.ok(!shortcut.inventory.some((app) => app.id === 'custom.sandmann'));
+  assert.equal(shortcut.preferences.endpoint_positions[0].enabled, true);
+  const shortcutHome = await scenario('shortcut-home', 'home');
+  assert.ok(shortcutHome.ui_text.includes('Sandmann'));
   assert.ok(shortcut.ui_text.includes('Configure'));
   assert.ok(shortcut.ui_text.includes('Sandmann'));
   assert.ok(
@@ -763,7 +813,7 @@ try {
   const removed = await scenario('shortcut-removed', `${shortcutsPage},down,enter,down,enter`);
   assert.equal(removed.focus, 'TileEditor');
   assert.equal(removed.subpage, 'Shortcuts');
-  assert.deepEqual(removed.preferences.custom_tiles, []);
+  assert.deepEqual(removed.preferences.endpoints, []);
   assert.ok(!removed.preferences.favorites.includes('custom.sandmann'));
   assert.ok(!removed.inventory.some((app) => app.id === 'custom.sandmann'));
   const tileEditorOpen = `${shortcutsPage},enter,await-tile-editor`;

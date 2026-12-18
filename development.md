@@ -131,9 +131,16 @@ backend. Avoid copying the whole SDK library directory or the TV's graphics driv
 ### Release binary size
 
 Release builds use full link-time optimization, one codegen unit and stripped symbols.
-The default speed-oriented optimization level is retained for rendering, image processing
-and on-demand glyph tessellation. Full LTO can increase release link time and memory use.
+`pnpm build` selects Thumb-2 instructions on Cortex-A9 and defaults to `opt-level = "z"`
+for webOS. The gnueabi calling convention and VFP baseline are unchanged. The font parser,
+glyph tessellator and fast preview JPEG encoder retain level 3. Desktop releases keep the
+default speed optimization. Full LTO can increase release link time and memory use.
 Panic unwinding is retained because Luna subscription callbacks recover from handler panics.
+
+`build.rs` compresses the translation catalog and companion HTML, CSS and JavaScript into
+Cargo's output directory. Translations decode once on first use; the companion workers
+decode individual assets on demand and send the original bytes. When adding a page asset,
+update both the build list and the explicit routes in `src/bundle.rs`.
 
 The runtime font parser enables only `std` and `variable-fonts`. Character maps, metrics,
 legacy `kern` tables and glyph outlines remain available, including variable-font outlines.
@@ -142,6 +149,8 @@ The renderer does not use glyph names or the optional OpenType/Apple shaping tab
 Compare sizes using the same pinned toolchain, target, features and build environment on
 both revisions. For TV measurements, run `pnpm build` with `WEBOS_NDK` set, then measure
 `target/armv7-unknown-linux-gnueabi/release/luma` and its siblings `luma-helper` and `luma-early` in bytes.
+For a speed comparison on TV, rebuild with `CARGO_PROFILE_RELEASE_OPT_LEVEL=3 pnpm build`
+and compare frame pacing, first use of new glyphs and companion preview latency.
 Desktop measurements use `cargo build --locked --release --package luma --package luma-tv-helper`
 and `target/release/`. Desktop results do not establish TV size or performance.
 
@@ -224,6 +233,27 @@ When enabled, the app drawer shows a centered, single-line name beneath the focu
 in both styles, with wider row spacing and scroll padding for the name. Long names are ellipsized
 to the card width. Favorites, Home previews and app-management cards stay unlabeled; labels do not
 change card sizes or hit regions. The preference is stored as `show_drawer_app_names`.
+
+### Lua Home widgets
+
+See [Widget SDK v1](WIDGETS.md) for the contract and examples. `widget-runtime` embeds
+vendored Lua 5.4 through mlua. It owns the restricted environment, feed policy and row
+validation. `src/widgets.rs` persists up to four slots in preferences, checks edit revisions
+and dispatches visible Home work off SDL. `src/view/widget_layout.rs` consumes only
+validated rows. Greeting, Weather (including style previews), Stocks and Crypto use
+the same sandbox and layout primitives as installed scripts. `assets/widgets/markets.lua`
+is shared between both quote types. `src/widgets/providers.rs` captures provider state,
+formats localized data and caches results by input. A separate bounded queue for bundled
+scripts keeps custom HTTP latency out of built-in rendering. The launcher owns placement,
+weather setup focus and actions. An enabled imported widget subscribes to its source provider
+even if the original card is hidden. A URL-backed widget never activates that provider.
+The paired editor exports only Lua source, using a revision for installed scripts and
+a widget ID for built-ins. Imports stay in the browser until preview or save.
+`/api/lua` uses the existing paired-device authorization and write header. Authoring is
+companion-only; the TV can move, hide and restore installed widgets. Preview uses sample
+JSON or an existing provider snapshot and the companion renders the rows approximately.
+Scripted and capture runs disable custom
+feed requests. Run `cargo test -p luma-widget-runtime` for the offline SDK fixtures.
 
 ### Market price widgets
 
@@ -522,7 +552,8 @@ Sidebar breadcrumbs show at most the last three levels, retaining the current pa
 choice; additional instances use `icons`. Lucide, Kickstand and Kuankuan compile to vector meshes;
 Breezy retains its original PNGs. No icons are fetched at runtime. Sources, licenses, adaptations
 and mappings are documented in `assets/weather/README.md`; Kuankuan's preferred editable `.ai`
-sources ship alongside its SVGs. `pnpm assets:weather` optionally restores pinned original files.
+sources remain in the public repository, linked from the packaged notices alongside the SVGs.
+`pnpm assets:weather` optionally restores pinned original files.
 Weather → Widget style → Show location name defaults on. Both appearance controls sit above the
 layout previews in Widget style, not on the Weather configuration page. Returning from the icon
 picker restores its row in Widget style. Turning off the location name hides the city in every style and size,
@@ -885,14 +916,20 @@ choosable icons with their bundled SVG markup, and the limit). `POST save`, `rem
 need the session token in `X-Luma-Token` and a JSON body of at most 4 KiB. Saves are validated with
 the preference validation rules (`clean_input_name`, `valid_tile_url`, `TILE_ICONS`, `TILE_LIMIT`,
 `new_tile_id`).
-Creation and editing are available only on this companion page, which uses a flat background.
+Creation and editing are available on this page, in the paired Widgets editor and
+on the TV through **Add widget → Invoke Endpoint** or a placed widget's **Configure** action.
 The TV lists saved shortcuts as selectable description rows matching HDMI settings. Pressing one
 opens a popup with **Test shortcut** and **Remove shortcut**; Back returns to the same row.
-The System version retains a separate muted, non-interactive surface. Removal clears the
-shortcut from preferences, favorites and hidden apps without attempting a platform uninstall.
-Each accepted companion change sends the complete list back to the launcher:
-new tiles join the end of the Home favorites, removed ones leave favorites and hidden apps, and
-preferences are saved. Accepted changes are revisioned and queued before replying to the page;
+Each shortcut has a native 1×1 Home widget. Its stable slot references the shortcut ID,
+so changing its title or URL preserves placement. Focus never sends a request. OK on a
+focused shortcut dispatches the webhook off the SDL thread. Lua cannot run or export it.
+`endpoints` and `endpoint_positions` replace the old `custom_tiles` preferences.
+Legacy entries are ignored and their IDs are removed from favorites and hidden apps.
+Hidden endpoints and those without space stay under **Invoke Endpoint** in the
+widget catalog. Removing a widget keeps its configuration, while deleting the shortcut
+also deletes its placement. No synthetic app enters the inventory.
+Each accepted companion change sends the complete list back to the launcher.
+Accepted changes are revisioned and queued before replying to the page;
 reopening retains the worker's latest list until the launcher acknowledges every pending revision.
 Changes are applied even if the modal closed meanwhile, since the page was already told they were
 saved. The TV modal blocks other input, so the two editors never interleave.
@@ -1017,7 +1054,13 @@ physical pixels before computing metrics, wrapping and outline scaling; the effe
 size keys the run cache, including across drawable-density changes. Rounding down preserves
 the view's fitted text bounds; optical-font selection remains unchanged. `LUMA_FONT_SIZE_SNAP=0`
 restores fractional sizes for comparison; diagnostics expose `font_size_snapping`. CJK fonts open
-only when needed; there are no glyph bitmap atlases or full-font mesh exports.
+only when needed. Each Chinese and Korean weight is a checksummed Zstandard frame containing
+the static TTF. The renderer inflates the selected weight once, with a 16 MiB output limit.
+There are no glyph bitmap atlases or full-font mesh exports.
+
+The vector compiler stores exact vertex attributes once and writes byte planes and delta-coded
+16-bit indices (`LUMAVEC2`). It verifies the triangle stream bit-for-bit with the runtime decoder.
+Meshes too large for 16-bit indices or smaller without indexing retain `LUMAVEC1`.
 
 MSAA mode requests 4× MSAA, with 2×/single-sample fallbacks if EGL rejects a configuration.
 Analytic mode requests a single-sample window. Multisampled text draws
@@ -1698,6 +1741,9 @@ positions, keeping their configuration. Background thumbnails reserve their 16:9
 pairing and device management. The HTTP transport is unencrypted and intended for trusted
 networks. `web-devices.json` stores device IDs, key hashes, pairing and activity times and the
 last peer IP. Activity is checkpointed hourly or on address changes to limit flash writes.
+After a restart, saved entries show re-pairing guidance until the browser presents a valid
+cookie. An authenticated settings load renews the HttpOnly cookie. The TV cannot identify
+a browser by its name or IP when the cookie is missing.
 Keys expire after 90 days of inactivity. Revocation commits the new list before reporting
 success, closes matching sockets and invalidates queued work. Disabling access invalidates the
 current session generation without deleting device records. Wallpaper uploads are serialized
@@ -1829,6 +1875,11 @@ one base64-encoded JSON request and refuses uninstall. The companion receives on
 current menu and sends commands for that menu revision. Desktop previews share an
 in-memory store and never run mapped actions.
 
+During source discovery, OK finishes capture and opens **Choose by name** with OK selected.
+Back still cancels. Selecting an app saves through the editor’s current gesture and app rule.
+Undo keeps the previous binding local. The helper checks the full mapping digest under
+the shortcut lock so Undo cannot restore a second shortcut after reassignment. Configurable actions retain separate save and test controls.
+
 **Reset to defaults** in Remote → Settings requires a separate confirmation on either device.
 The paired command identifies only the current menu revision and reset row. Under the helper
 lock, Luma checks ownership and compares the current mapping digest, pointer and IR input
@@ -1842,8 +1893,9 @@ checks file ownership, validates any saved scripts and decides whether Luma can 
 `Status` checks remote ownership under the helper lock. An existing native or legacy
 mapper returns a conflict instead of opening its controller. **Check again** requests a
 fresh status after the user uninstalls the other mapper. A session-only conflict requires
-a full TV restart. The uninstall prompt points to **Disable mapper** when a startup
-script can be disabled, otherwise to **Check again**. Both interfaces show the affected
+a full TV restart. While the standalone package is installed, the helper withholds startup
+actions and rejects earlier confirmations. After uninstall, **Disable at startup** appears
+only when the helper can move the leftover scripts. Both interfaces show the affected
 filenames before confirmation. The helper checks their SHA-256 fingerprint under the lock
 and moves the scripts to a private backup directory. It never runs them.
 
@@ -1864,9 +1916,14 @@ If Luma’s mapper failed to start, its recovery controls are on the Remote page
 
 `pnpm screenshots --remote` captures setup, existing-mapper, running, inactive, discovery,
 restart-required and unknown-hook states using desktop-only `LUMA_TEST_MAPPER` fixtures.
-**Map Button** waits for a key. Desktop previews accept arrows, Return, digits,
+**Map button** waits for a key. Desktop previews accept arrows, Return, digits,
 R/G/Y/B or F1–F4 for color keys, Escape to cancel, or a scripted `button:blue` press.
 TV captures use the helper, not the desktop key mapping.
+
+Both app pickers use the launcher's visible inventory, including favorites and Live TV.
+Only launch targets include Luma. Filtering affects new choices and leaves stored rules
+intact. Each nested picker keeps its own search. The companion filters locally so the
+original revision and row index still identify the action on the TV.
 
 ## Remote button shortcut
 
@@ -1880,7 +1937,7 @@ The TV and paired **Settings → Remote** panels show **Open Luma with** only wh
 built-in mapper is running. Both use the same button list and call
 `luma-helper shortcut-setting status|off|BUTTON` through Homebrew Channel. This setting
 belongs to the TV and stays out of preference imports. **Off** clears the shortcut, not
-the mapper’s `66-luma-shortcut` boot hook. Stop the mapper in **Remote → Settings** before
+the mapper’s `66-luma-shortcut` boot hook. Choose **Remote → Settings → Disable mapper** before
 testing foreground commands. Keep legacy shortcut migration tests in sync with the hook format.
 
 The optional `luma-helper shortcut MODE BUTTON` process reads 16-byte ARM32 Linux input events.

@@ -165,6 +165,10 @@ pub struct Catalog {
 /// too, plus one not yet created per kind while there is room for another.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct WebWidget {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lua: Option<crate::widgets::Summary>,
     pub widget: HomeWidget,
     /// 1 for the first widget of a kind, 2 for the next, as the TV numbers them.
     pub number: u8,
@@ -248,6 +252,19 @@ impl WebWidget {
                 }
             });
         Self {
+            shortcut: if let HomeWidget::Shortcut(i) = widget {
+                preferences.shortcut(i).map(|t| t.id.clone())
+            } else {
+                None
+            },
+            lua: if let HomeWidget::Lua(i) = widget {
+                preferences
+                    .lua_widgets
+                    .get(&i)
+                    .map(crate::widgets::Summary::from)
+            } else {
+                None
+            },
             widget,
             number,
             present: exists && preferences.has_widget(widget),
@@ -455,6 +472,8 @@ const LABELS: &[(&str, &str)] = &[
     ("searching", "searching"),
     ("setWeatherLocation", "setWeatherLocation"),
     ("shortcuts", "shortcuts"),
+    ("invokeEndpoint", "invokeEndpoint"),
+    ("configure", "configure"),
     ("noTiles", "noTiles"),
     ("addTile", "addTile"),
     ("newTile", "newTile"),
@@ -513,6 +532,13 @@ const LABELS: &[(&str, &str)] = &[
     ("settings", "settings"),
     ("background", "background"),
     ("widgets", "widgets"),
+    ("luaWidgets", "luaWidgets"),
+    ("luaImport", "luaImport"),
+    ("luaExport", "luaExport"),
+    ("luaCopy", "luaCopy"),
+    ("luaHint", "luaHint"),
+    ("luaSample", "luaSample"),
+    ("delete", "delete"),
     ("system", "system"),
     ("remote", "webRemote"),
     ("clock", "clock"),
@@ -550,6 +576,8 @@ const LABELS: &[(&str, &str)] = &[
     ("tvInput", "tvInput"),
     ("remoteShortcut", "remoteShortcut"),
     ("pleaseWait", "pleaseWait"),
+    ("mapperSearch", "mapperSearch"),
+    ("mapperNoMatches", "mapperNoMatches"),
     ("mapperResetHint", "mapperResetHint"),
     ("close", "close"),
     ("mapperTextTooLong", "mapperTextTooLong"),
@@ -662,6 +690,7 @@ pub fn listing(settings: &Settings, catalog: &Catalog) -> serde_json::Value {
         "tileLimit": crate::model::TILE_LIMIT,
         "system": catalog.system,
         "widgets": catalog.widgets,
+        "luaLimit": crate::widgets::LIMIT,
         "tvRemote": catalog.tv_remote,
         "tvRemoteError": catalog.tv_remote_error,
         "grid": { "columns": crate::model::HOME_GRID_COLUMNS, "rows": crate::model::HOME_GRID_ROWS },

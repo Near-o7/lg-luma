@@ -1072,6 +1072,12 @@ function buttonMapperSection() {
     loading.append(create('span', 'sr-only', labels.pleaseWait));
     return group(null, loading);
   }
+  const depth = panel.depth ?? 0;
+  const returning = !panel.busy && depth < mapperDepth;
+  if (!panel.busy) {
+    mapperDepth = depth;
+    mapperQueries.length = panel.appPicker ? depth + 1 : depth;
+  }
   const controls = [];
   const send = (operation) => {
     if (
@@ -1166,6 +1172,18 @@ function buttonMapperSection() {
     });
     rows.push(form);
   } else {
+    const icons = new Map((state.library?.apps ?? []).map((app, index) => [app.id, index]));
+    const lines = [];
+    let search;
+    if (panel.appPicker) {
+      search = create('input', 'text-field');
+      search.type = 'search';
+      search.name = 'mapper-search';
+      search.placeholder = labels.mapperSearch;
+      search.setAttribute('aria-label', labels.mapperSearch);
+      search.value = mapperQueries[depth] ?? '';
+      rows.push(search);
+    }
     panel.rows.forEach((row, index) => {
       const reset = row.reset === true;
       const pick = button(
@@ -1174,6 +1192,11 @@ function buttonMapperSection() {
         row.press ? 'mapper-pick mapper-press' : 'mapper-pick',
       );
       if (row.disabled) pick.disabled = true;
+      if (row.appId === 'com.ecklf.luma') {
+        pick.append(create('span', 'thumb mapper-luma'));
+      } else if (icons.has(row.appId)) {
+        pick.append(thumb(icons.get(row.appId)));
+      }
       pick.append(title(row.title));
       if (row.detail) pick.append(create('span', 'muted', row.detail));
       const line = create(
@@ -1188,6 +1211,7 @@ function buttonMapperSection() {
         next.setAttribute('aria-label', strings.right + ' · ' + row.title);
         line.append(previous, next);
       }
+      lines.push(line);
       rows.push(line);
       if (reset) {
         rows.push(
@@ -1197,13 +1221,53 @@ function buttonMapperSection() {
         );
       }
     });
+    if (search) {
+      const empty = create('p', 'hint', labels.mapperNoMatches);
+      empty.setAttribute('role', 'status');
+      rows.push(empty);
+      const filter = () => {
+        mapperQueries[depth] = search.value;
+        const query = search.value.trim().toLowerCase();
+        // Keep the original revision and row index even when only one result remains.
+        lines.forEach((line, index) => {
+          line.hidden = !panel.rows[index].title.toLowerCase().includes(query);
+        });
+        empty.hidden = lines.some((line) => !line.hidden);
+      };
+      search.addEventListener('input', filter);
+      search.addEventListener('keydown', (event) => {
+        if (event.key === 'ArrowDown' || event.key === 'Enter') {
+          event.preventDefault();
+          lines
+            .find((line) => !line.hidden)
+            ?.querySelector('button')
+            ?.focus();
+        }
+      });
+      filter();
+    }
   }
   const section = group(null, ...rows);
   section.tabIndex = -1;
   section.id = 'button-mapper';
   section.setAttribute('aria-busy', String(panel.busy));
+  if (returning && panel.selected != null) {
+    // Replies can arrive through either the command or the next poll.
+    queueMicrotask(() => {
+      if (!section.isConnected || document.activeElement !== document.body) return;
+      const selected = section.querySelector('#mapper-pick_' + panel.selected);
+      if (selected && !selected.closest('[hidden]')) {
+        selected.focus({ preventScroll: true });
+        selected.scrollIntoView({ block: 'nearest' });
+      }
+    });
+  }
   return section;
 }
+
+// Nested launch pickers must never overwrite the parent rule filter.
+const mapperQueries = [];
+let mapperDepth = 0;
 
 // Keep the current settings page inert behind one dialog across status polls.
 function showMapperPrompt() {
@@ -1214,6 +1278,7 @@ function showMapperPrompt() {
     return false;
   }
   element('mapper-listening-title').textContent = panel.title;
+  element('mapper-listening-hint').textContent = panel.hint ?? '';
   if (!dialog.open) dialog.showModal();
   return true;
 }
@@ -1968,6 +2033,20 @@ function tileEditor() {
   return form;
 }
 
+function editEndpoint(tile) {
+  editingTile = tile?.id ?? 'new';
+  tileDraft = {
+    title: '',
+    method: 'POST',
+    ...tile,
+    url: '',
+    icon: tile?.icon || state.tileIcons[0].id,
+  };
+  selectedWidget = null;
+  render();
+  document.querySelector('.tile-editor input')?.focus();
+}
+
 function tileRows() {
   const l = state.labels;
   const rows = [];
@@ -1982,22 +2061,14 @@ function tileRows() {
     const text = create('span', 'tile-text');
     text.append(create('span', 'title', tile.title), create('span', 'muted', tile.method));
     row.append(tileGlyph(tile.icon), text);
-    row.addEventListener('click', () => {
-      editingTile = tile.id;
-      tileDraft = { ...tile, url: '', icon: tile.icon || state.tileIcons[0].id };
-      render();
-    });
+    row.addEventListener('click', () => editEndpoint(tile));
     rows.push(row);
   }
   if (editingTile === 'new') rows.push(tileEditor());
   else if (state.tiles.length < state.tileLimit) {
     const add = create('button', 'pill-button add-tile', l.addTile);
     add.type = 'button';
-    add.addEventListener('click', () => {
-      editingTile = 'new';
-      tileDraft = { title: '', url: '', method: 'POST', icon: state.tileIcons[0].id };
-      render();
-    });
+    add.addEventListener('click', () => editEndpoint());
     rows.push(add);
   }
   return rows;
@@ -2160,6 +2231,11 @@ function widgetKind(widget) {
 
 // "Weather", then "Weather 2", "Weather 3" for further ones, as the TV numbers them.
 function widgetName(entry) {
+  if (entry.shortcut)
+    return (
+      state.tiles.find((tile) => tile.id === entry.shortcut)?.title ?? state.labels.invokeEndpoint
+    );
+  if (entry.lua) return entry.lua.name;
   const l = state.labels;
   const kind = widgetKind(entry.widget);
   const name =
@@ -2321,6 +2397,312 @@ function marketRows(entry) {
   ];
 }
 
+// The browser never executes scripts. Preview is a bounded set of native rows
+// returned by the TV with user-supplied sample JSON, not a live feed request.
+let luaDraft;
+
+function downloadLua(name, code) {
+  const link = create('a');
+  link.download = `${name.replace(/[^\p{L}\p{N}_-]+/gu, '-').slice(0, 64) || 'widget'}.lua`;
+  link.href = URL.createObjectURL(new Blob([code], { type: 'text/plain;charset=utf-8' }));
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+}
+
+function luaSkill(button) {
+  const box = create('div', 'lua-field');
+  const command = create('input', 'text-field');
+  command.readOnly = true;
+  command.dir = 'ltr';
+  command.setAttribute('aria-label', 'luma-widget · Agent Skill');
+  command.value = 'npx skills add ecklf/lg-luma --skill luma-widget';
+  command.addEventListener('click', () => command.select());
+  const copy = button(state.labels.luaCopy, async (b) => {
+    command.focus();
+    command.select();
+    try {
+      await navigator.clipboard.writeText(command.value);
+    } catch {
+      // Local HTTP often lacks navigator.clipboard. Leave the text selected
+      // for manual copying when the older browser command is unavailable.
+      if (!document.execCommand?.('copy')) return;
+    }
+    b.textContent = '✓';
+    setTimeout(() => {
+      b.textContent = state?.labels.luaCopy ?? '';
+    }, 1800);
+  });
+  const actions = create('div', 'tile-actions');
+  actions.append(command, copy);
+  box.append(create('span', 'hint', 'luma-widget · Agent Skill'), actions);
+  return box;
+}
+
+function luaPreview(result) {
+  const card = create('div', 'lua-preview');
+  const { name, width, height } = result.manifest;
+  card.append(create('small', 'hint', `${name} · ${width} × ${height}`));
+  for (const row of result.rows) {
+    if ('progress' in row) {
+      const progress = create('progress');
+      progress.value = row.progress;
+      card.append(progress);
+    } else if (row.row) {
+      const line = create('div', 'lua-line');
+      for (const item of row.row.items) {
+        const label = item.kind === 'spacer' ? '' : item.value;
+        const value = create('span', `lua-${item.color}`, label);
+        value.style.fontSize = `${Math.min(40, item.size)}px`;
+        value.style.fontWeight = String(item.weight);
+        value.style.opacity = String(item.opacity);
+        line.append(value);
+      }
+      card.append(line);
+    } else if (row.bars || row.sparkline) {
+      const bars = create('div', 'lua-bars');
+      for (const value of row.bars ?? row.sparkline) {
+        const bar = create('span');
+        bar.style.height = `${Math.max(2, value * 100)}%`;
+        if (row.sparkline) bar.className = 'lua-point';
+        bars.append(bar);
+      }
+      card.append(bars);
+    } else {
+      card.append(
+        create(
+          'div',
+          row.headline ? 'lua-number' : row.caption ? 'hint' : '',
+          row.headline ?? row.caption ?? row.text,
+        ),
+      );
+    }
+  }
+  return card;
+}
+
+function luaEditor() {
+  const l = state.labels;
+  const box = create('div', 'row stacked lua-editor');
+  const button = (label, run, variant = '') => {
+    const b = create('button', `pill-button ${variant}`, label);
+    b.type = 'button';
+    b.addEventListener('click', async () => {
+      b.disabled = true;
+      try {
+        await run(b);
+      } catch (error) {
+        if (error instanceof PairingNeeded) startPairing(error.message);
+        else message(error.message, true);
+      } finally {
+        b.disabled = false;
+      }
+    });
+    return b;
+  };
+  const actions = create('div', 'tile-actions');
+  const importFile = (target, accept) => {
+    const file = create('input');
+    file.type = 'file';
+    file.accept = '.lua,.txt';
+    file.hidden = true;
+    file.addEventListener('change', async () => {
+      const selected = file.files[0];
+      file.value = '';
+      if (!selected) return;
+      if (selected.size > 32768) return message('Lua > 32 KiB', true);
+      try {
+        const code = await selected.text();
+        if (state && file.isConnected) await accept(code);
+      } catch (error) {
+        if (error instanceof PairingNeeded) startPairing(error.message);
+        else message(error.message, true);
+      }
+    });
+    target.append(
+      file,
+      button(`${l.luaImport} .lua`, () => file.click()),
+    );
+  };
+  if (!luaDraft) {
+    const installed = state.widgets.filter((entry) => entry.lua);
+    const open = async (revision, code) => {
+      const examples = await call('api/lua', { action: 'examples' });
+      const source = revision
+        ? (await call('api/lua', { action: 'read', revision })).source
+        : { code: code ?? examples.clock, settings: '{}', url: '', lan: false };
+      if (!state) return;
+      luaDraft = { revision, examples, source, sample: '' };
+      render();
+    };
+    for (const { lua } of installed) actions.append(button(lua.name, () => open(lua.revision)));
+    if (installed.length < state.luaLimit) {
+      actions.append(button(l.addWidget, () => open(null)));
+      importFile(actions, (code) => open(null, code));
+    }
+    box.append(actions);
+    const choices = state.widgets.filter(
+      (entry) =>
+        entry.widget !== 'favorites' &&
+        !entry.shortcut &&
+        (entry.lua ||
+          entry.present ||
+          entry.weather ||
+          entry.market ||
+          entry.widget === 'greeting'),
+    );
+    if (choices.length) {
+      const picker = create('select');
+      const label = `${l.luaExport} .lua`;
+      picker.setAttribute('aria-label', label);
+      picker.append(create('option', '', label));
+      for (const entry of choices)
+        picker.append(create('option', '', widgetName(entry) + (entry.lua ? ' · Lua' : '')));
+      picker.addEventListener('change', async () => {
+        const entry = choices[picker.selectedIndex - 1];
+        if (!entry) return;
+        picker.disabled = true;
+        try {
+          const target = entry.lua ? { revision: entry.lua.revision } : { widget: entry.widget };
+          const { code } = await call('api/lua', { action: 'export', ...target });
+          downloadLua(widgetName(entry), code);
+        } catch (error) {
+          if (error instanceof PairingNeeded) startPairing(error.message);
+          else message(error.message, true);
+        } finally {
+          picker.disabled = false;
+          picker.selectedIndex = 0;
+        }
+      });
+      const control = create('span', 'select-control');
+      control.append(picker);
+      box.append(control);
+    }
+    box.append(luaSkill(button));
+    return box;
+  }
+  const draft = luaDraft;
+  const { source, examples, revision } = draft;
+  const field = (label, owner, key, rows) => {
+    const wrap = create('label', 'lua-field', label);
+    const input = create(rows ? 'textarea' : 'input', 'text-field');
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.dir = 'ltr';
+    if (rows) input.rows = rows;
+    input.value = owner[key];
+    input.addEventListener('input', () => {
+      owner[key] = input.value;
+    });
+    wrap.append(input);
+    box.append(wrap);
+    return input;
+  };
+  box.append(create('p', 'hint', l.luaHint));
+  const templates = create('div', 'tile-actions');
+  importFile(templates, (code) => {
+    source.code = code;
+    if (luaDraft === draft) render();
+  });
+  if (!revision) {
+    for (const [key, label, sample] of [
+      ['clock', l.clock, ''],
+      [
+        'forecast',
+        'Open-Meteo',
+        JSON.stringify({
+          daily: {
+            time: ['2026-04-01', '2026-04-02', '2026-04-03'],
+            temperature_2m_min: [5, 6, 7],
+            temperature_2m_max: [12, 15, 16],
+          },
+        }),
+      ],
+      [
+        'watchlist',
+        l.stocks,
+        JSON.stringify({ quotes: [{ symbol: 'ACME', price: 42, history: [0.2, 0.5, 0.3, 0.8] }] }),
+      ],
+    ])
+      templates.append(
+        button(label, () => {
+          source.code = examples[key];
+          draft.sample = sample;
+          render();
+        }),
+      );
+  }
+  box.append(templates);
+  const help = create('details');
+  help.append(
+    create('summary', '', 'Lua SDK · AI'),
+    luaSkill(button),
+    create('p', 'hint', examples.sdk),
+  );
+  box.append(help);
+  field('Lua 5.4', source, 'code', 12);
+  field(`${l.settings} · JSON`, source, 'settings', 2);
+  const url = field('JSON · GET', source, 'url');
+  url.placeholder = 'https://…';
+  const local = create('label', '', 'LAN · HTTP(S) · IPv4');
+  const lan = create('input');
+  lan.type = 'checkbox';
+  lan.checked = source.lan;
+  lan.addEventListener('change', () => {
+    source.lan = lan.checked;
+  });
+  local.prepend(lan);
+  box.append(local);
+  field(l.luaSample, draft, 'sample', 3);
+  const result = create('div');
+  result.setAttribute('aria-live', 'polite');
+  const close = () => {
+    luaDraft = undefined;
+    render();
+  };
+  const update = async (command) => {
+    const reply = await call('api/lua', command);
+    if (!state || luaDraft !== draft) return;
+    state.widgets = reply.widgets;
+    selectedWidget = null;
+    close();
+    message(strings.saved);
+    schedulePreview();
+  };
+  actions.append(
+    button(strings.preview, async () => {
+      try {
+        const reply = await call('api/lua', { action: 'preview', source, sample: draft.sample });
+        result.replaceChildren(luaPreview(reply));
+      } catch (error) {
+        if (error instanceof PairingNeeded) throw error;
+        result.replaceChildren(create('pre', 'tv-remote-error', error.message));
+      }
+    }),
+    button(l.cancel, close),
+  );
+  if (revision) {
+    let armed = false;
+    actions.append(
+      button(
+        l.delete,
+        (b) => {
+          if (armed) return update({ action: 'delete', revision });
+          armed = true;
+          b.textContent = `${l.delete}?`;
+        },
+        'danger',
+      ),
+    );
+  }
+  actions.append(
+    button(l.save, () => update({ action: 'save', source, previous: revision }), 'strong'),
+  );
+  box.append(result, actions);
+  return box;
+}
+
 // Below the grid: every crypto and stocks widget, and weather widgets after the first.
 function widgetCards() {
   return state.widgets
@@ -2397,6 +2779,15 @@ function widgetGrid() {
   }
   const actions = create('div', 'tile-actions widget-actions');
   if (selected?.present) {
+    if (selected.shortcut) {
+      const tile = state.tiles.find((item) => item.id === selected.shortcut);
+      if (tile) {
+        const configure = create('button', 'pill-button', l.configure);
+        configure.type = 'button';
+        configure.addEventListener('click', () => editEndpoint(tile));
+        actions.append(configure);
+      }
+    }
     const remove = create('button', 'pill-button danger', l.removeWidget);
     remove.type = 'button';
     remove.addEventListener('click', () => {
@@ -2406,11 +2797,16 @@ function widgetGrid() {
     actions.append(remove);
   }
   const available = state.widgets.filter((entry) => !entry.present);
-  if (available.length) {
+  const canCreateEndpoint = state.tiles && state.tiles.length < state.tileLimit;
+  if (available.length || canCreateEndpoint) {
     const adding = selected && !selected.present;
     const choices = [
       { label: adding ? l.cancel : l.add, value: null, disabled: !adding },
-      ...available.map((entry) => ({ label: widgetName(entry), value: entry.widget })),
+      ...available.map((entry) => ({
+        label: entry.shortcut ? `${l.invokeEndpoint} · ${widgetName(entry)}` : widgetName(entry),
+        value: entry.widget,
+      })),
+      ...(canCreateEndpoint ? [{ label: l.invokeEndpoint, value: 'new_endpoint' }] : []),
     ];
     const picker = selectControl(
       l.addWidget,
@@ -2418,6 +2814,7 @@ function widgetGrid() {
       choices,
       adding ? selected.widget : null,
       (widget) => {
+        if (widget === 'new_endpoint') return editEndpoint();
         selectedWidget = widget;
         render();
         const editor = element('sections');
@@ -2554,6 +2951,7 @@ function sections() {
     ],
     widgets: () => [
       group(l.widgetPosition, widgetGrid()),
+      group(l.luaWidgets, luaEditor()),
       group(
         l.greeting,
         textRow('greeting_name', l.greetingName),
@@ -2665,7 +3063,8 @@ function apply(result) {
   // Rebuilding while someone types would drop their cursor.
   if (
     focused?.classList.contains('text-field') &&
-    (focused.name !== 'mapper-field' || previousRevision === result.system?.button_mapper?.revision)
+    (!['mapper-field', 'mapper-search'].includes(focused.name) ||
+      previousRevision === result.system?.button_mapper?.revision)
   )
     return;
   // Nor may it pull the piece out from under a finger mid-drag; the drop renders.
@@ -2713,6 +3112,7 @@ function changeMany(values) {
 /* ---------- Pairing ---------- */
 
 function startPairing(note = '') {
+  luaDraft = undefined;
   cancelStockSearch?.();
   const mapperField = element('mapper-field');
   if (mapperField) mapperField.value = '';

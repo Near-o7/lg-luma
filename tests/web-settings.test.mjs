@@ -197,6 +197,9 @@ function harness(confirm = () => true) {
     append(...children) {
       this.children.push(...children);
     },
+    prepend(...children) {
+      this.children.unshift(...children);
+    },
     replaceChildren(...children) {
       this.children = children;
     },
@@ -383,6 +386,120 @@ function widgetHarness() {
   return { context, calls, grid: () => vm.runInContext('widgetGrid()', context).children };
 }
 
+test('Lua editor previews sample data without saving it or executing browser code', async () => {
+  const { context } = widgetHarness();
+  vm.runInContext(between('let luaDraft;', '// Below the grid:'), context);
+  context.state.luaLimit = 4;
+  const requests = [];
+  context.call = async (route, body) => {
+    requests.push({ route, ...structuredClone(body) });
+    if (body.action === 'examples') return { clock: 'return {}' };
+    if (body.action === 'preview') {
+      return { manifest: { name: 'Test', width: 1, height: 1 }, rows: [{ text: '<img>' }] };
+    }
+    return { widgets: [{ lua: { name: 'Test', revision: 'abcdefgh' } }] };
+  };
+  const editor = () => vm.runInContext('luaEditor()', context).children;
+  await editor()[0].children[0].listeners.click();
+  const fields = editor();
+  const sample = fields.at(-3).children[0];
+  sample.value = '{"lights":3}';
+  sample.listeners.input();
+  const [preview, , save] = fields.at(-1).children;
+  await preview.listeners.click();
+  assert.equal(fields.at(-2).children[0].children[1].textContent, '<img>');
+  assert.equal(requests[1].sample, sample.value);
+  await save.listeners.click();
+  assert.equal(requests[2].action, 'save');
+  assert.equal(requests[2].source.code, 'return {}');
+  assert.equal(requests[2].sample, undefined);
+  assert.equal(editor()[0].children[0].textContent, 'Test');
+});
+
+test('Lua export downloads source at the slot limit and import opens a clean draft', async () => {
+  const { context } = widgetHarness();
+  vm.runInContext(between('let luaDraft;', '// Below the grid:'), context);
+  context.state.luaLimit = 1;
+  context.state.widgets[1].present = true;
+  context.state.widgets.push({
+    widget: { lua: 0 },
+    lua: { name: 'My Clock', revision: 'abcdefgh' },
+  });
+  const requests = [];
+  let download;
+  let blob;
+  context.Blob = Blob;
+  context.URL = {
+    createObjectURL(value) {
+      blob = value;
+      return 'blob:widget';
+    },
+    revokeObjectURL() {},
+  };
+  context.setTimeout = () => {};
+  context.document.body.append = (link) => {
+    link.click = () => {
+      download = link.download;
+    };
+    link.remove = () => {};
+  };
+  context.call = async (_, body) => {
+    requests.push(structuredClone(body));
+    if (body.action === 'export') return { code: 'return {}' };
+    if (body.action === 'save') return { widgets: [] };
+    return {};
+  };
+  const editor = () => vm.runInContext('luaEditor()', context).children;
+  const [picker] = editor()[1].children;
+  picker.selectedIndex = 2;
+  await picker.listeners.change();
+  assert.deepEqual(requests[0], { action: 'export', widget: { extra_weather: 0 } });
+  picker.selectedIndex = 3;
+  await picker.listeners.change();
+  assert.deepEqual(requests[1], { action: 'export', revision: 'abcdefgh' });
+  assert.equal(download, 'My-Clock.lua');
+  assert.equal(await blob.text(), 'return {}');
+  context.state.luaLimit = 4;
+  const file = editor()[0].children.find((node) => node.type === 'file');
+  file.isConnected = true;
+  file.files = [blob];
+  await file.listeners.change();
+  assert.equal(requests.at(-1).action, 'examples');
+  await editor().at(-1).children.at(-1).listeners.click();
+  assert.equal(requests.at(-1).previous, null);
+  assert.deepEqual(requests.at(-1).source, {
+    code: 'return {}',
+    url: '',
+    settings: '{}',
+    lan: false,
+  });
+});
+
+test('skill installation command can be copied on HTTPS or selected on local HTTP', async () => {
+  const { context } = widgetHarness();
+  vm.runInContext(between('let luaDraft;', '// Below the grid:'), context);
+  context.state.luaLimit = 4;
+  const [field, copy] = vm.runInContext('luaEditor()', context).children.at(-1)
+    .children[1].children;
+  let selected = false;
+  field.select = () => {
+    selected = true;
+  };
+  context.navigator = {};
+  await copy.listeners.click();
+  assert.ok(selected);
+  assert.equal(context.document.activeElement, field);
+  let copied;
+  context.navigator.clipboard = {
+    writeText(text) {
+      copied = text;
+    },
+  };
+  context.setTimeout = () => {};
+  await copy.listeners.click();
+  assert.equal(copied, 'npx skills add ecklf/lg-luma --skill luma-widget');
+});
+
 test('one Add picker lists missing widgets and commits the typed widget only on placement', async () => {
   const { context, calls, grid } = widgetHarness();
   const [, , actions] = grid();
@@ -410,6 +527,37 @@ test('one Add picker lists missing widgets and commits the typed widget only on 
       settings: { action: 'add', widget: { extra_weather: 0 }, column: 1, row: 0 },
     },
   ]);
+});
+
+test('Invoke Endpoint opens a fresh form or configures the selected endpoint by ID', () => {
+  const { context, calls, grid } = widgetHarness();
+  const tile = { id: 'custom.lamp', title: 'Lamp', method: 'POST' };
+  context.state.tiles = [tile];
+  context.state.tileLimit = 64;
+  context.state.labels.invokeEndpoint = 'Invoke Endpoint';
+  context.state.labels.configure = 'Configure';
+  const opened = [];
+  context.editEndpoint = (entry) => opened.push(entry);
+  const select = grid()[2].children[0].children[0];
+  const option = select.children.at(-1);
+  assert.equal(option.textContent, 'Invoke Endpoint');
+  select.value = option.value;
+  select.listeners.change();
+  context.selectedWidget = { shortcut: 0 };
+  context.state.widgets.push({
+    widget: context.selectedWidget,
+    shortcut: tile.id,
+    present: true,
+    column: 1,
+    row: 0,
+    width: 1,
+    height: 1,
+  });
+  const configure = grid()[2].children[0];
+  assert.equal(configure.textContent, 'Configure');
+  configure.listeners.click();
+  assert.deepEqual(opened, [undefined, tile]);
+  assert.equal(calls.length, 0);
 });
 
 test('the Add picker can cancel placement without saving', async () => {
@@ -1280,25 +1428,33 @@ test('remote button labels cover all TV languages', async () => {
     'remoteShortcut',
     'remoteShortcutHelp',
     'pleaseWait',
+    'mapperSearch',
+    'mapperNoMatches',
     'mapperResetHint',
     'mapperResetChanged',
     'mapperSetup',
+    'mapperManual',
+    'mapperAdvanced',
+    'mapperParameters',
+    'mapperPickSave',
+    'mapperUndoChanged',
+    'mapperRegion',
+    'mapperOpen',
+    'mapperCopy',
+    'mapperDisableButton',
     'mapperStart',
     'mapperAdd',
-    'mapperBasic',
-    'mapperBasicHelp',
     'mapperPictureHelp',
     'mapperAutomationHelp',
     'mapperExperimentalHelp',
-    'mapperLongHelp',
-    'mapperDoubleHelp',
     'mapperRulesHelp',
     'mapperPressButton',
     'mapperRestore',
-    'mapperPaused',
     'mapperRestart',
-    'mapperNoScript',
-    'mapperPausedRestart',
+    'mapperInstalled',
+    'mapperStartupDetected',
+    'mapperStartupHint',
+    'mapperDisableStartup',
     'tvInput',
     'checkAgain',
     'mapperDetected',
@@ -1401,6 +1557,38 @@ function mapperHarness() {
   return { context, calls, panel, rows, poll };
 }
 
+test('app search keeps original row indices and separate nested filters', async () => {
+  const { context, panel, rows, calls } = mapperHarness();
+  const picker = {
+    ...panel,
+    depth: 2,
+    appPicker: true,
+    hint: '',
+    rows: [{ title: 'Browser' }, { title: 'Netflix' }],
+  };
+  context.state.system.button_mapper = picker;
+  const [, search, browser, netflix, empty] = rows();
+  search.value = 'missing';
+  search.listeners.input();
+  assert.equal(empty.hidden, false);
+  search.value = 'NETF';
+  search.listeners.input();
+  assert.equal(browser.hidden, true);
+  assert.equal(netflix.hidden, false);
+  assert.equal(empty.hidden, true);
+  netflix.children[0].listeners.click();
+  await context.queue;
+  assert.equal(calls.at(-1).body.action, 'buttons_12_pick_1');
+  context.state.system.button_mapper = { ...picker, depth: 4 };
+  assert.equal(rows()[1].value, '');
+  context.state.system.button_mapper = picker;
+  assert.equal(rows()[1].value, 'NETF');
+  context.state.system.button_mapper = panel;
+  rows();
+  context.state.system.button_mapper = picker;
+  assert.equal(rows()[1].value, '');
+});
+
 test('Remote only shows controls for the current setup state and groups gestures in editors', async () => {
   const { context, panel, rows, poll, calls } = mapperHarness();
   const { system } = context.state;
@@ -1411,44 +1599,52 @@ test('Remote only shows controls for the current setup state and groups gestures
   system.button_mapper = { ...root, rows: [{ title: 'Set up mapper' }] };
   assert.equal(rows().length, 1);
   assert.equal(rows()[0].children[0].children[0].textContent, 'Set up mapper');
-  const hint = 'Please uninstall, then come back and disable below';
+  const hint = "Uninstall Magic Mapper to use Luma's built-in button mapping.";
   system.button_mapper = {
     ...root,
-    title: 'Magic Mapper detected',
+    title: 'Magic Mapper is installed',
     hint,
-    rows: [{ title: 'Disable mapper', detail: 'z-magic-mapper' }, { title: 'Check again' }],
+    rows: [{ title: 'Check again' }],
   };
   const conflict = rows();
-  assert.equal(conflict.length, 4);
-  assert.equal(conflict[0].children[0].textContent, 'Magic Mapper detected');
+  assert.equal(conflict.length, 3);
+  assert.equal(conflict[0].children[0].textContent, 'Magic Mapper is installed');
   assert.equal(conflict[1].textContent, hint);
-  assert.equal(conflict[2].children[0].children[0].textContent, 'Disable mapper');
-  assert.equal(conflict[3].children[0].children[0].textContent, 'Check again');
+  assert.equal(conflict[2].children[0].children[0].textContent, 'Check again');
   assert.deepEqual(calls, []);
   conflict[2].children[0].listeners.click();
   await context.queue;
   assert.equal(calls[0].body.action, 'buttons_12_pick_0');
   system.button_mapper = {
     ...root,
-    title: 'LG Input Hook · Restart required',
-    hint: 'Fully restart the TV to clear this session.',
-    rows: [{ title: 'Disable mapper', disabled: true }, { title: 'Check again' }],
+    title: 'Previous mapper startup detected',
+    hint: 'Disable it to let Luma manage your remote.',
+    rows: [{ title: 'Disable at startup' }],
+  };
+  const startup = rows();
+  assert.equal(startup.length, 3);
+  assert.equal(startup[2].children[0].children[0].textContent, 'Disable at startup');
+  system.button_mapper = {
+    ...root,
+    title: 'Restart your TV',
+    hint: 'Fully restart the TV to finish switching to Luma.',
+    rows: [{ title: 'Check again' }],
   };
   const restart = rows();
   assert.equal(restart[0].children.length, 1);
   assert.equal(restart[0].children[0].textContent, system.button_mapper.title);
   assert.equal(restart[1].textContent, system.button_mapper.hint);
-  assert.equal(restart[2].children[0].disabled, true);
-  restart[3].children[0].listeners.click();
+  assert.equal(restart.length, 3);
+  restart[2].children[0].listeners.click();
   await context.queue;
-  assert.equal(restart[2].children[0].disabled, true);
-  assert.equal(calls[1].body.action, 'buttons_12_pick_1');
+  assert.equal(calls[1].body.action, 'buttons_12_pick_0');
   system.button_mapper = {
     ...root,
     root: false,
     rows: [],
     busy: true,
     listening: true,
+    hint: 'OK · Choose by name',
     title: 'Press a button to continue',
   };
   const dialog = context.element('mapper-listening');
@@ -1463,6 +1659,7 @@ test('Remote only shows controls for the current setup state and groups gestures
   assert.equal(context.showMapperPrompt(), true);
   assert.equal(context.showMapperPrompt(), true);
   assert.equal(opens, 1);
+  assert.equal(context.element('mapper-listening-hint').textContent, 'OK · Choose by name');
   assert.equal(context.element('mapper-listening-title').textContent, 'Press a button to continue');
   const html = await fs.readFile(
     new URL('../assets/web-access/index.html', import.meta.url),
@@ -1477,11 +1674,16 @@ test('Remote only shows controls for the current setup state and groups gestures
   system.button_mapper = {
     ...root,
     shortcut: true,
-    rows: [{ title: 'Map Button' }, { title: 'Red' }, { title: 'Settings', group: true }],
+    rows: [
+      { title: 'Map button', group: true },
+      { title: 'Red' },
+      { title: 'Settings', group: true },
+    ],
   };
   const running = rows();
   assert.equal(running[0], shortcut);
-  assert.equal(running[1].children[0].children[0].textContent, 'Map Button');
+  assert.equal(running[1].children[0].children[0].textContent, 'Map button');
+  assert.match(running[1].className, /mapper-group-start/);
   assert.equal(running[2].children[0].children[0].textContent, 'Red');
   assert.doesNotMatch(running[2].className, /mapper-group-start/);
   assert.equal(running[3].children[0].children[0].textContent, 'Settings');

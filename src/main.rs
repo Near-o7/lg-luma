@@ -7,6 +7,7 @@ mod button_mapper;
 #[path = "app-subscription.rs"]
 mod app_subscription;
 mod branding;
+mod bundle;
 mod companion;
 mod damage;
 mod diagnostics;
@@ -58,6 +59,7 @@ mod webhook;
 #[cfg(all(feature = "webos", any(target_os = "linux", test)))]
 #[path = "webos-compat.rs"]
 mod webos_compat;
+mod widgets;
 
 #[cfg(test)]
 mod tests;
@@ -411,17 +413,15 @@ fn dispatch_buttons(state: &mut State, platform: &Platform, paired: bool) {
     let Some(job) = session.take(paired) else {
         return;
     };
-    // App rules target foreground apps. The controller's full inventory also
-    // includes hidden services, system overlays and external input wrappers.
-    if matches!(job.request, magic_mapper_runtime::editor::Request::Apps)
-        && session.model.as_ref().is_some_and(|m| {
+    // Both pickers use the same visible apps as the launcher.
+    if matches!(job.request, magic_mapper_runtime::editor::Request::Apps) {
+        let rule = session.model.as_ref().is_some_and(|m| {
             matches!(
                 m.rows().get(m.selection()).map(|r| &r.op),
                 Some(magic_mapper_runtime::editor::Op::PickApp)
             )
-        })
-    {
-        state.button_reply(job, Ok(state.rule_apps()));
+        });
+        state.button_reply(job, Ok(state.mapper_apps(rule)));
     } else if let Err(ButtonJob::Editor(job)) = platform.send_buttons(ButtonJob::Editor(job)) {
         state.button_reply(job, Err("Mapper unavailable".into()));
     }
@@ -910,6 +910,20 @@ fn weather_tick(
         }
     }
     for (index, config) in state.preferences.extra_weather.iter().enumerate() {
+        let subscribed;
+        let config = if !config.enabled
+            && widgets::subscribed(
+                &state.preferences,
+                model::HomeWidget::ExtraWeather(index as u8),
+            ) {
+            subscribed = model::WeatherWidgetSettings {
+                enabled: true,
+                ..config.clone()
+            };
+            &subscribed
+        } else {
+            config
+        };
         if index == extra.len() {
             extra.push(None);
         }
@@ -1174,6 +1188,14 @@ fn run() -> Result<(), String> {
     }
     let weather_cache = weather_service::cache_path(&preferences_path);
     state.weather.cache = weather_service::load_cache(&weather_cache);
+    let initial_time = options
+        .time
+        .unwrap_or_else(|| OffsetDateTime::now_utc().to_offset(local_offset));
+    for widget in state.preferences.widgets() {
+        if widget.uses_builtin_lua() && state.preferences.has_widget(widget) {
+            state.builtin_cards.rows(&state, widget, initial_time, None);
+        }
+    }
     let mut extra_weather_services = Vec::new();
     let weather_service = weather_service::Service::new(
         weather_service::Client::new(options.weather_test_server.as_deref())?,
@@ -1212,6 +1234,7 @@ fn run() -> Result<(), String> {
         let now = options
             .time
             .unwrap_or_else(|| OffsetDateTime::now_utc().to_offset(local_offset));
+        state.builtin_cards.poll();
         let scene = view::scene(&state, &assets, now);
         let has_glass = scene
             .draw
@@ -1337,8 +1360,7 @@ fn run() -> Result<(), String> {
             false
         }
     };
-    let mut renderer =
-        renderer::Renderer::new(&assets.root.join("font.ttf"), gles, text_config.embolden)?;
+    let mut renderer = renderer::Renderer::new(&assets.root, gles, text_config.embolden)?;
     startup_stage("renderer");
     // Only consult the TV release on TV, never change desktop defaults based on host files.
     let release = webos
@@ -1546,12 +1568,20 @@ fn run() -> Result<(), String> {
     let mut inventory_retry: Option<Instant> = None;
     let mut input_refresh = input_refresh::Refresh::default();
     let scripted_input = !options.script.is_empty();
+    let widget_network = !scripted_input
+        && options.screenshot.is_none()
+        && options.frames.is_none()
+        && options.time.is_none()
+        && options.profile_frames.is_none()
+        && options.weather_test_server.is_none()
+        && options.market_test_server.is_none();
     let mut scene = compose(
         &mut state,
         &assets,
         options.time.unwrap_or_else(OffsetDateTime::now_utc),
     );
     let mut sleep_at: Option<(Instant, web_access::Grant)> = None;
+    let mut lua_widgets = widgets::Scheduler::default();
     while running {
         let frame_started = Instant::now();
         let now = options
@@ -1897,6 +1927,13 @@ fn run() -> Result<(), String> {
                     let pending = state.apply_web_widget(change);
                     running &= services.apply(pending, &mut state);
                 }
+                web_access::Event::Lua(edit, reply) => {
+                    let result = widgets::edit(&mut state, edit, &preferences_path);
+                    let _ = reply.send(result);
+                }
+                web_access::Event::LuaSnapshot(manifest, reply) => {
+                    let _ = reply.send(widgets::Snapshot::for_script(&state, &manifest));
+                }
                 web_access::Event::Pairing(..) => {}
             }
         }
@@ -2109,6 +2146,7 @@ fn run() -> Result<(), String> {
         if visible {
             state.dirty |= state.stock_search.tick(market_service.search.as_ref());
         }
+        state.dirty |= state.builtin_cards.poll();
         state.dirty |= state.markets.tick(
             &market_service,
             &state.preferences,
@@ -2116,6 +2154,7 @@ fn run() -> Result<(), String> {
             visible,
             OffsetDateTime::now_utc().unix_timestamp(),
         );
+        state.dirty |= lua_widgets.tick(&mut state, now, visible, widget_network);
         if std::mem::take(&mut state.update_check_requested) {
             if let Some(version) = &options.test_update_version {
                 state.update_response(Ok(
@@ -2608,6 +2647,7 @@ fn run() -> Result<(), String> {
                     if press.as_ref().is_some_and(|p| p.pointer) {
                         if let Some(held) = Press::release(&mut press, true)
                             && !held.held
+                            && held.target == state.focus
                             && !held.gap_expired(Instant::now())
                             && hit(&scene.controls, &window, x, y, &state).as_ref()
                                 == Some(&held.target)

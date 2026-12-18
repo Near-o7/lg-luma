@@ -329,6 +329,43 @@ fn favorites_widget_uses_grid_placement_can_be_removed_and_restores_its_position
 }
 
 #[test]
+fn up_reaches_the_first_favorite_row_before_an_endpoint_widget() {
+    let mut state = ready();
+    state.preferences.reduced_motion = true;
+    state.preferences.show_weather = false;
+    state
+        .inventory
+        .apps
+        .extend((0..13).map(|i| crate::model::App::new(&format!("extra.{i}"), "Extra")));
+    let ids: Vec<_> = state
+        .inventory
+        .apps
+        .iter()
+        .take(13)
+        .map(|a| a.id.clone())
+        .collect();
+    state.preferences.favorites = Some(ids.clone());
+    state.replace_tiles(vec![crate::model::CustomTile {
+        id: "custom.lamp".into(),
+        title: "Lamp".into(),
+        url: "http://127.0.0.1:9/hook".into(),
+        ..Default::default()
+    }]);
+    for rows in [2, 3] {
+        assert!(state.preferences.set_favorite_rows(rows));
+        state.open(0);
+        let home = controls(&state);
+        state.pointer_focus(Target::App(ids[6 * (rows as usize - 1)].clone()));
+        for row in (0..rows - 1).rev() {
+            state.direction(Direction::Up, &home);
+            assert_eq!(state.focus, Target::App(ids[6 * row as usize].clone()));
+        }
+        state.direction(Direction::Up, &home);
+        assert_eq!(state.focus, Target::HomeShortcut("custom.lamp".into()));
+    }
+}
+
+#[test]
 fn resizing_favorites_reserves_real_grid_rows_and_repairs_collisions() {
     use crate::model::{
         HomeWidget::{Favorites, Greeting, Weather},
