@@ -12,7 +12,7 @@ use crate::{
         INPUTS_SECTION, KEYS, Overlay, Page, Rect, SYSTEM_SECTION, State, Subpage, TV_INPUT_ROW,
         Target, TextField, TvInput, WIDGETS_SECTION,
     },
-    weather::{self, Unit},
+    weather::Unit,
 };
 use std::{
     collections::BTreeMap,
@@ -1542,7 +1542,6 @@ fn brand_mark(out: &mut Scene, assets: &Assets, app: &App, rect: Rect, language:
                 "browser" => ("globe", language.t("browser")),
                 "moonlight" => ("moonlight", "Moonlight"),
                 "gaming" => ("gaming", app.title.as_str()),
-                "custom" => (app.mark, app.title.as_str()),
                 _ => ("generic", app.title.as_str()),
             };
             let font = if brand == "generic" {
@@ -1642,244 +1641,8 @@ fn home_widget_rect(state: &State, widget: HomeWidget, position: WidgetPosition)
     )
 }
 
-fn home_widgets(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime) {
-    let start = out.draw.len();
-    let language = state.preferences.language;
-    for widget in state.preferences.widgets() {
-        if widget == HomeWidget::Favorites || !state.preferences.has_widget(widget) {
-            continue;
-        }
-        let cell = home_widget_rect(state, widget, state.preferences.widget_position(widget));
-        if matches!(widget.kind(), HomeWidget::Crypto | HomeWidget::Stocks) {
-            market_widget(out, state, assets, widget, cell);
-            continue;
-        }
-        if widget.kind() == HomeWidget::Weather {
-            let config = state.preferences.weather_settings(widget);
-            if config.small
-                || (config.style == crate::model::WeatherStyle::OneLine
-                    && config
-                        .location
-                        .as_ref()
-                        .and_then(|place| state.widget_weather(widget).reading(place))
-                        .is_none())
-            {
-                small_weather(out, state, assets, cell, widget);
-                continue;
-            }
-            let mut summary = weather_summary_layout(state, assets, widget);
-            if state.preferences.weather_settings(widget).style
-                == crate::model::WeatherStyle::OneLine
-                && state
-                    .preferences
-                    .weather_settings(widget)
-                    .location
-                    .as_ref()
-                    .and_then(|place| state.widget_weather(widget).reading(place))
-                    .is_some()
-            {
-                summary.icon_rect.x += cell.x - 84.;
-                for (_, _, _, rect) in &mut summary.parts {
-                    rect.x += cell.x - 84.;
-                }
-                weather_summary(out, state, assets, summary, cell, widget);
-                continue;
-            }
-            // Reflow rather than shrinking the entire widget: text remains legible
-            // even when a translated condition or location name is unusually long.
-            // Keep the original temperature size unless width fitting requires
-            // shrinking it; the row offsets are based on that original size.
-            summary.width = cell.w;
-            let origin_x = summary.icon_rect.x;
-            summary.icon_rect.x = cell.x;
-            for (_, _, _, rect) in &mut summary.parts {
-                let inset = if rect.x > origin_x {
-                    (rect.x - origin_x).min(168.)
-                } else {
-                    0.
-                };
-                rect.x = cell.x + inset;
-                rect.w = cell.w - inset;
-            }
-            for (label, style, _, rect) in &mut summary.parts {
-                if state
-                    .preferences
-                    .weather_settings(widget)
-                    .location
-                    .is_none()
-                    && label == language.t("setWeatherLocation")
-                {
-                    // Setup is an action, not expendable metadata: keep its full
-                    // translated label readable within the fixed widget width.
-                    style.size = style.size.min(28.);
-                    rect.h =
-                        assets.lines(label, *style, rect.w) as f32 * style.size * style.line_height;
-                    summary.height = summary.height.max(rect.y + rect.h);
-                } else {
-                    (*label, *style) = assets.fit_line(label, *style, rect.w, 24.);
-                }
-            }
-            weather_summary(out, state, assets, summary, cell, widget);
-            continue;
-        }
-        // Keep the original typography within the wider 4×1 footprint,
-        // fitting long translations rather than clipping the widget.
-        let label = language.greeting(now.hour(), &state.preferences.greeting_name);
-        let scale = (cell.h / 128.).min(1.);
-        let style = assets.fit_text(
-            &label,
-            text(90.4 * scale, 500, -0.065).leading(1.05),
-            cell.w,
-        );
-        let height = style.size * style.line_height;
-        let date_band = if state.preferences.show_date {
-            32.8 * scale
-        } else {
-            0.
-        };
-        let top = cell.y + (cell.h - date_band - height) / 2.;
-        if state.preferences.show_date {
-            let date = state.preferences.date_format.format(language, now);
-            let (date, date_style) =
-                assets.fit_line(&date, text(18.4 * scale, 600, 0.12), cell.w, 14. * scale);
-            out.text(
-                date,
-                Rect::new(cell.x, top, cell.w, 24. * scale),
-                date_style,
-                c(0xf5f5f5, 0.72),
-                false,
-            );
-        }
-        out.text(
-            label,
-            Rect::new(cell.x, top + date_band, cell.w, height),
-            style,
-            WHITE,
-            false,
-        );
-    }
-    out.fade(start, 1. - state.drawer_progress(), 1.);
-}
-
-fn market_widget(out: &mut Scene, state: &State, assets: &Assets, kind: HomeWidget, cell: Rect) {
-    let language = state.preferences.language;
-    let config = crate::markets::settings(&state.preferences, kind);
-    let slot = &state.markets.slots[crate::markets::index(kind)];
-    let symbol = if config.symbol.is_empty() {
-        language.t(kind.key())
-    } else {
-        &config.symbol
-    };
-    let value = slot
-        .quote
-        .as_ref()
-        .map(crate::markets::format_price)
-        .unwrap_or_else(|| {
-            language
-                .t(if config.symbol.is_empty() {
-                    "notSet"
-                } else if slot.failed {
-                    "marketUnavailable"
-                } else {
-                    "marketLoading"
-                })
-                .to_owned()
-        });
-    let age = slot
-        .quote
-        .as_ref()
-        .map(|quote| {
-            crate::markets::relative_age(
-                language,
-                quote.timestamp,
-                OffsetDateTime::now_utc().unix_timestamp(),
-            )
-        })
-        .unwrap_or_default();
-    let status = if slot.failed && slot.quote.is_some() {
-        language.t("lastReading")
-    } else {
-        ""
-    };
-    for (label, y, size, height) in [
-        (symbol, 0., 20., 24.),
-        (value.as_str(), 26., 34., 42.),
-        (status, 96., 10., 14.),
-    ] {
-        let (label, style) = assets.fit_line(label, text(size, 500, -0.02), cell.w, 10.);
-        out.text(
-            label,
-            Rect::new(cell.x, cell.y + y, cell.w, height),
-            style,
-            WHITE,
-            false,
-        );
-    }
-    let change = slot
-        .quote
-        .as_ref()
-        .and_then(|quote| quote.change_percent)
-        .filter(|change| change.is_finite());
-    let (label, color, icon) = if let Some(change) = change {
-        // Values rounding to zero are neutral, not misleading green/red zeroes.
-        let change = if change.abs() < 0.005 { 0. } else { change };
-        if change > 0. {
-            (format!("+{change:.2}%"), c(0x32d583, 1.), Some("market-up"))
-        } else if change < 0. {
-            (
-                format!("{change:.2}%"),
-                c(0xf97066, 1.),
-                Some("market-down"),
-            )
-        } else {
-            ("0.00%".into(), WHITE, None)
-        }
-    } else {
-        (
-            language
-                .t(if config.symbol.is_empty() {
-                    "configureInSettings"
-                } else {
-                    "marketChangeUnavailable"
-                })
-                .to_owned(),
-            c(0xf5f5f5, 0.65),
-            None,
-        )
-    };
-    let inset = if icon.is_some() { 23. } else { 0. };
-    if let Some(icon) = icon {
-        out.icon(
-            assets,
-            icon,
-            Rect::new(cell.x, cell.y + 73., 18., 18.),
-            color,
-        );
-    }
-    let change_space = if config.symbol.is_empty() {
-        cell.w
-    } else {
-        152.
-    } - inset;
-    let (label, style) = assets.fit_line(&label, text(18., 550, 0.), change_space, 12.);
-    let change_width = assets.width(&label, style);
-    out.text(
-        label,
-        Rect::new(cell.x + inset, cell.y + 70., change_space, 24.),
-        style,
-        color,
-        false,
-    );
-    let age_offset = inset + change_width + 16.;
-    let (age, style) = assets.fit_line(&age, text(14., 450, 0.), cell.w - age_offset, 10.);
-    out.text(
-        age,
-        Rect::new(cell.x + age_offset, cell.y + 73., cell.w - age_offset, 20.),
-        style,
-        c(0xf5f5f5, 0.78),
-        false,
-    );
-}
+mod widget_layout;
+use widget_layout::home_widgets;
 
 fn favorites_dock(out: &mut Scene, state: &State, assets: &Assets) {
     if !state.preferences.show_favorites_dock {
@@ -1960,388 +1723,6 @@ fn favorites_dock(out: &mut Scene, state: &State, assets: &Assets) {
     out.draw.push(Draw::Clip(Some(state.content_viewport())));
 }
 
-fn small_weather(out: &mut Scene, state: &State, assets: &Assets, cell: Rect, widget: HomeWidget) {
-    let config = state.preferences.weather_settings(widget);
-    if config.style == crate::model::WeatherStyle::OneLine
-        && config
-            .location
-            .as_ref()
-            .and_then(|place| state.widget_weather(widget).reading(place))
-            .is_some()
-    {
-        let mut summary = weather_summary_layout(state, assets, widget);
-        summary.icon_rect.x += cell.x - 84.;
-        for (_, _, _, rect) in &mut summary.parts {
-            rect.x += cell.x - 84.;
-        }
-        weather_summary(out, state, assets, summary, cell, widget);
-        return;
-    }
-    let language = state.preferences.language;
-    let config = state.preferences.weather_settings(widget);
-    let weather = state.widget_weather(widget);
-    let place = config.location.as_ref();
-    let reading = place.and_then(|place| weather.reading(place));
-    let label = reading.map_or_else(
-        || {
-            language
-                .t(if place.is_none() {
-                    "setWeatherLocation"
-                } else if weather.loading {
-                    "loadingWeather"
-                } else {
-                    "weatherUnavailable"
-                })
-                .to_owned()
-        },
-        |reading| weather::format_temperature(reading.temperature, config.unit),
-    );
-    let icon = reading.map_or("partly-cloudy", |reading| weather::condition(reading).icon);
-    paint_weather_icon(
-        out,
-        assets,
-        config.visible_icon_style(),
-        icon,
-        Rect::new(cell.x, cell.y, 48., 48.),
-    );
-    let inset = if config.visible_icon_style() == WeatherIconStyle::None {
-        0.
-    } else {
-        60.
-    };
-    let (label, style) = if reading.is_some() {
-        assets.fit_line(&label, text(48., 500, -0.025), cell.w - inset, 16.)
-    } else {
-        // Keep the complete setup/loading/error action, wrapping within its cell.
-        let mut style = text(if config.small { 20. } else { 24. }, 500, -0.025).leading(1.2);
-        while assets.lines(&label, style, cell.w - inset) > 2 && style.size > 14. {
-            style.size -= 1.;
-        }
-        (label, style)
-    };
-    out.text(
-        label,
-        Rect::new(cell.x + inset, cell.y, cell.w - inset, 58.),
-        style,
-        WHITE,
-        false,
-    );
-    let detail = if let Some(reading) = reading {
-        let condition = language.t(weather::condition(reading).key);
-        if config.show_location {
-            place.map_or_else(
-                || condition.to_owned(),
-                |place| format!("{} · {condition}", place.name),
-            )
-        } else {
-            condition.to_owned()
-        }
-    } else if config.show_location {
-        place
-            .map_or(language.t("weather"), |place| place.name.as_str())
-            .to_owned()
-    } else {
-        language.t("weather").to_owned()
-    };
-    let (detail, style) = assets.fit_line(&detail, text(18., 450, 0.), cell.w, 14.);
-    out.text(
-        detail,
-        Rect::new(cell.x, cell.y + 66., cell.w, 26.),
-        style,
-        c(0xf5f5f5, 0.78),
-        false,
-    );
-    if weather.failed && reading.is_some() {
-        let (label, style) =
-            assets.fit_line(language.t("lastReading"), text(16., 400, 0.), cell.w, 14.);
-        out.text(
-            label,
-            Rect::new(cell.x, cell.y + 96., cell.w, 24.),
-            style,
-            c(0xf5f5f5, 0.65),
-            false,
-        );
-    }
-    if place.is_none() {
-        let target = if widget == HomeWidget::Weather {
-            Target::WeatherConfigure
-        } else {
-            Target::ConfigureWidget(widget)
-        };
-        if state.focus == target && !state.pointer {
-            out.border(cell.inset(-5.), 8.6, 2., WHITE);
-        }
-        out.control(target, cell, true);
-    }
-}
-
-struct WeatherSummary {
-    height: f32,
-    width: f32,
-    icon: String,
-    icon_style: WeatherIconStyle,
-    icon_rect: Rect,
-    show_icon: bool,
-    parts: Vec<(String, TextStyle, Color, Rect)>,
-}
-fn weather_summary_layout(state: &State, assets: &Assets, widget: HomeWidget) -> WeatherSummary {
-    weather_summary_layout_for(
-        state,
-        assets,
-        state.preferences.weather_settings(widget).style,
-        false,
-        widget,
-    )
-}
-
-fn weather_summary_layout_for(
-    state: &State,
-    assets: &Assets,
-    style: crate::model::WeatherStyle,
-    preview: bool,
-    widget: HomeWidget,
-) -> WeatherSummary {
-    use crate::model::WeatherStyle;
-    let language = state.preferences.language;
-    let config = state.preferences.weather_settings(widget);
-    let weather = state.widget_weather(widget);
-    // Settings previews are deliberately offline samples, even before a location is configured.
-    let sample = weather::Location {
-        name: "Vienna".into(),
-        region: String::new(),
-        country: String::new(),
-        latitude: 48.2085,
-        longitude: 16.3721,
-    };
-    let place = if preview {
-        Some(&sample)
-    } else {
-        config.location.as_ref()
-    };
-    let reading = if preview {
-        Some(weather::Reading {
-            temperature: 14.2,
-            code: 2,
-            is_day: true,
-        })
-    } else {
-        place.and_then(|place| weather.reading(place))
-    };
-    let mut parts = Vec::new();
-    let mut add = |label: String, style: TextStyle, x: f32, y: f32, width: f32, opacity: f32| {
-        let (label, style) = assets.fit_line(&label, style, width, 24.);
-        let rect = Rect::new(
-            x,
-            y,
-            assets.width(&label, style) + 2.,
-            style.size * style.line_height,
-        );
-        parts.push((label, style, c(0xf5f5f5, opacity), rect));
-    };
-    let mut icon = "partly-cloudy".to_owned();
-    if let Some(place) = place {
-        add(
-            place.name.clone(),
-            text(30., 550, -0.02),
-            84.,
-            0.,
-            860.,
-            0.85,
-        );
-        if let Some(reading) = reading {
-            let condition = weather::condition(reading);
-            icon = condition.icon.to_owned();
-            add(
-                weather::format_temperature(reading.temperature, config.unit),
-                text(112., 500, -0.055),
-                252.,
-                46.,
-                680.,
-                0.96,
-            );
-            add(
-                if config.show_location {
-                    format!("{} · {}", place.name, language.t(condition.key))
-                } else {
-                    language.t(condition.key).into()
-                },
-                text(28., 450, -0.02),
-                252.,
-                180.,
-                760.,
-                0.78,
-            );
-            if weather.failed && !preview {
-                add(
-                    language.t("lastReading").into(),
-                    text(24., 400, 0.),
-                    252.,
-                    226.,
-                    760.,
-                    0.65,
-                );
-            }
-        } else {
-            add(
-                if weather.loading {
-                    language.t("loadingWeather")
-                } else {
-                    language.t("weatherUnavailable")
-                }
-                .into(),
-                text(40., 500, -0.025),
-                252.,
-                86.,
-                760.,
-                0.85,
-            );
-        }
-    } else {
-        add(
-            language.t("weather").into(),
-            text(30., 550, -0.02),
-            84.,
-            0.,
-            860.,
-            0.85,
-        );
-        add(
-            language.t("setWeatherLocation").into(),
-            text(40., 500, -0.025),
-            252.,
-            86.,
-            760.,
-            0.92,
-        );
-    }
-    let mut icon_rect = Rect::new(84., 64., 144., 144.);
-    let mut height = 268.;
-    if style == WeatherStyle::NoIcon
-        || (style == WeatherStyle::Standard
-            && config.visible_icon_style() == WeatherIconStyle::None)
-    {
-        for (_, _, _, rect) in parts.iter_mut().skip(1) {
-            rect.x = 84.;
-        }
-    } else if style == WeatherStyle::Compact {
-        icon_rect = Rect::new(84., 116., 32., 32.);
-        if reading.is_some() {
-            parts.remove(0);
-            let temperature = &mut parts[0];
-            temperature.1 = text(88., 500, -0.055);
-            temperature.3 = Rect::new(
-                84.,
-                0.,
-                assets.width(&temperature.0, temperature.1) + 2.,
-                106.,
-            );
-            let condition = &mut parts[1];
-            let (label, font) = assets.fit_line(&condition.0, text(26., 450, -0.02), 800., 24.);
-            condition.0 = label;
-            condition.1 = font;
-            condition.3 = Rect::new(
-                if config.visible_icon_style() == WeatherIconStyle::None {
-                    84.
-                } else {
-                    128.
-                },
-                116.,
-                assets.width(&condition.0, font) + 2.,
-                36.,
-            );
-            if let Some((_, _, _, rect)) = parts.get_mut(2) {
-                rect.x = 84.;
-                rect.y = 168.;
-            }
-            height = if parts.len() > 2 { 212. } else { 164. };
-        } else {
-            icon_rect.y = 90.;
-            if let Some((_, _, _, rect)) = parts.get_mut(1) {
-                rect.x = 128.;
-            }
-            height = 168.;
-        }
-    }
-    // Readings share one city/condition line in every style. Without a reading,
-    // keep the city header only when location names are enabled.
-    if (reading.is_some() || !config.show_location)
-        && place.is_some()
-        && !(style == WeatherStyle::Compact && reading.is_some())
-    {
-        parts.remove(0);
-        let offset = if reading.is_some() { 46. } else { 64. };
-        for (_, _, _, rect) in &mut parts {
-            rect.y -= offset;
-        }
-        icon_rect.y -= offset;
-        height -= offset;
-    }
-    if style == WeatherStyle::OneLine && reading.is_some() {
-        let width = if preview {
-            1000.
-        } else {
-            home_widget_rect(state, widget, state.preferences.widget_position(widget)).w
-        };
-        let small = !preview && config.small;
-        let icon_size = if small { 24. } else { 32. };
-        let temperature_x = if config.visible_icon_style() == WeatherIconStyle::None {
-            84.
-        } else {
-            84. + icon_size + 12.
-        };
-        icon_rect = Rect::new(84., 0., icon_size, icon_size);
-        let gap = if small { 8. } else { 12. };
-        let mut font = text(if small { 18. } else { 26. }, 450, -0.02);
-        let available = width - (temperature_x - 84.) - gap;
-        while font.size > 14.
-            && assets.width(&parts[0].0, font) + assets.width(&parts[1].0, font) + 4. > available
-        {
-            font.size -= 1.;
-        }
-        let temperature = &mut parts[0];
-        temperature.1 = font;
-        temperature.2 = c(0xf5f5f5, 0.78);
-        temperature.3 = Rect::new(
-            temperature_x,
-            0.,
-            assets.width(&temperature.0, font) + 2.,
-            36.,
-        );
-        let detail_x = temperature.3.x + temperature.3.w + gap;
-        let condition = &mut parts[1];
-        let (label, font) = assets.fit_line(
-            &condition.0,
-            font,
-            (width - (detail_x - 84.)).max(24.),
-            font.size,
-        );
-        condition.0 = label;
-        condition.1 = font;
-        condition.3 = Rect::new(detail_x, 0., assets.width(&condition.0, font) + 2., 36.);
-        if let Some((label, font, _, rect)) = parts.get_mut(2) {
-            (*label, *font) = assets.fit_line(label, *font, width - (temperature_x - 84.), 14.);
-            rect.x = temperature_x;
-            rect.y = 48.;
-            rect.w = assets.width(label, *font) + 2.;
-        }
-        height = if parts.len() > 2 { 84. } else { 36. };
-    }
-    let right = parts
-        .iter()
-        .map(|(_, _, _, rect)| rect.x + rect.w)
-        .fold(228., f32::max);
-    WeatherSummary {
-        height,
-        width: right - 84.,
-        icon,
-        icon_style: config.visible_icon_style(),
-        icon_rect,
-        show_icon: style != WeatherStyle::NoIcon
-            && config.visible_icon_style() != WeatherIconStyle::None,
-        parts,
-    }
-}
-
 fn paint_weather_icon(
     out: &mut Scene,
     assets: &Assets,
@@ -2358,101 +1739,6 @@ fn paint_weather_icon(
             .push(Draw::TintedImage(path, rect, 0., true, WHITE));
     } else {
         out.image(path, rect, 0., true);
-    }
-}
-
-fn paint_weather_summary(
-    out: &mut Scene,
-    assets: &Assets,
-    summary: &WeatherSummary,
-    x: f32,
-    y: f32,
-    scale: f32,
-) {
-    let transform = |rect: Rect| {
-        Rect::new(
-            x + rect.x * scale,
-            y + rect.y * scale,
-            rect.w * scale,
-            rect.h * scale,
-        )
-    };
-    if summary.show_icon {
-        paint_weather_icon(
-            out,
-            assets,
-            summary.icon_style,
-            &summary.icon,
-            transform(summary.icon_rect),
-        );
-    }
-    for (label, style, color, rect) in &summary.parts {
-        let mut style = *style;
-        style.size *= scale;
-        out.text(label.clone(), transform(*rect), style, *color, false);
-    }
-}
-fn weather_summary(
-    out: &mut Scene,
-    state: &State,
-    assets: &Assets,
-    summary: WeatherSummary,
-    cell: Rect,
-    widget: HomeWidget,
-) {
-    let scale = if state.dock_layout().rows > 1 {
-        let height = summary
-            .parts
-            .iter()
-            .map(|(_, _, _, rect)| rect.y + rect.h)
-            .fold(
-                summary
-                    .height
-                    .max(summary.icon_rect.y + summary.icon_rect.h),
-                f32::max,
-            );
-        (cell.h / height).min(1.)
-    } else {
-        1.
-    };
-    let x = cell.x * (1. - scale);
-    let label_focus = summary.parts.last().map(|(_, style, _, rect)| {
-        // The label's layout line box includes leading above and below the
-        // text. Keep the focus ring snug to the label rather than the whole
-        // weather row, which also contains the location icon.
-        let leading = style.size * (style.line_height - 1.).max(0.);
-        Rect::new(
-            x + rect.x * scale,
-            cell.y + (rect.y + leading / 2.) * scale,
-            rect.w * scale,
-            (rect.h - leading).max(style.size) * scale,
-        )
-    });
-    paint_weather_summary(out, assets, &summary, x, cell.y, scale);
-    if state
-        .preferences
-        .weather_settings(widget)
-        .location
-        .is_none()
-    {
-        let target = if widget == HomeWidget::Weather {
-            Target::WeatherConfigure
-        } else {
-            Target::ConfigureWidget(widget)
-        };
-        let rect = Rect::new(
-            cell.x,
-            cell.y,
-            summary.width * scale,
-            summary.height * scale,
-        );
-        if state.focus == target
-            && !state.pointer
-            && let Some(label) = label_focus
-        {
-            out.border(label.inset(-5.), 8.6, 2., c(0xf0f0f0, 0.95));
-        }
-        out.control(target, rect, true);
     }
 }
 
@@ -2607,6 +1893,7 @@ struct Row<'a> {
     rect: Rect,
     title: &'a str,
     icon: Option<&'a str>,
+    app: Option<&'a App>,
     value: Option<&'a str>,
     description: Option<&'a str>,
     selected: bool,
@@ -2651,6 +1938,7 @@ impl<'a> Row<'a> {
             rect,
             title,
             icon: None,
+            app: None,
             value: None,
             description: None,
             selected: false,
@@ -2693,6 +1981,17 @@ impl<'a> Row<'a> {
             c(0xeeeeee, 0.73)
         };
         let mut x = self.rect.x + 24.2;
+        if let Some(app) = self.app {
+            app_face(
+                out,
+                assets,
+                app,
+                Rect::new(x, self.rect.y + 12., 64., 36.),
+                state.preferences.language,
+                5.,
+            );
+            x += 80.;
+        }
         if let Some(icon) = self.icon {
             out.icon(
                 assets,
@@ -2714,7 +2013,10 @@ impl<'a> Row<'a> {
             };
         let compact_value_width =
             if state.remote_page() && self.value.is_some() && self.icon.is_none() {
-                Some(mapper_detail_width(assets, self.title))
+                Some(
+                    mapper_detail_width(assets, self.title)
+                        - if self.app.is_some() { 80. } else { 0. },
+                )
             } else {
                 matches!(
                     self.target,
@@ -2983,16 +2285,7 @@ fn weather_style_settings(out: &mut Scene, state: &State, assets: &Assets) {
         // Match the outer 48px corners with a 20px inset: 48 - 20 = 28.
         let preview = Rect::new(1040., rect.y + 20., 700., rect.h - 40.);
         out.shape(preview, 28., c(0x192129, 1.));
-        let summary = weather_summary_layout_for(state, assets, style, true, state.active_weather);
-        let scale = 0.5_f32.min((preview.w - 64.) / summary.width);
-        paint_weather_summary(
-            out,
-            assets,
-            &summary,
-            preview.x + 32. - 84. * scale,
-            preview.y + (preview.h - summary.height * scale) / 2.,
-            scale,
-        );
+        widget_layout::preview(out, state, assets, style, preview);
         if style
             == state
                 .preferences
@@ -3294,6 +2587,7 @@ fn settings_sidebar(out: &mut Scene, state: &State, assets: &Assets) {
                 Some(Subpage::Weather) => language.t("weather"),
                 Some(Subpage::Shortcuts) => language.t("shortcuts"),
                 Some(Subpage::FavoriteRows) => language.t("favorites"),
+                Some(Subpage::ShortcutEdit { .. }) => language.t("invokeEndpoint"),
                 Some(Subpage::Clock) => language.t("clock"),
                 Some(Subpage::RemoteShortcut) => language.t("remoteShortcut"),
                 Some(Subpage::Language) => language.t("language"),
@@ -3374,7 +2668,7 @@ fn settings_sidebar(out: &mut Scene, state: &State, assets: &Assets) {
 }
 
 fn mapper_prompt(out: &mut Scene, state: &State, assets: &Assets) {
-    let panel = Rect::new(650., 420., 620., 240.);
+    let panel = Rect::new(650., 400., 620., 280.);
     out.controls.clear();
     out.modal = Some(panel);
     out.shape(Rect::new(0., 0., 1920., 1080.), 0., c(0x080b12, 0.70));
@@ -3385,7 +2679,16 @@ fn mapper_prompt(out: &mut Scene, state: &State, assets: &Assets) {
     out.shape(badge, 44., c(0xffffff, 0.08));
     out.border(badge, 44., 1., c(0xffffff, 0.10));
     out.icon(assets, "remote-control", badge.inset(18.), WHITE);
-    let prompt = state.preferences.language.t("mapperPressButton");
+    let language = state.preferences.language;
+    let hint = format!("OK · {}", language.t("mapperManual"));
+    out.text(
+        &hint,
+        Rect::new(panel.x, panel.y + 211., panel.w, 32.),
+        assets.fit_text(&hint, text(22., 500, 0.), panel.w - 72.),
+        c(0xffffff, 0.75),
+        true,
+    );
+    let prompt = language.t("mapperPressButton");
     let style = assets.fit_text(prompt, text(32., 550, -0.02), panel.w - 72.);
     out.text(
         prompt,
@@ -3420,7 +2723,7 @@ fn button_mapper(out: &mut Scene, state: &State, assets: &Assets) {
     if !listening && !title.is_empty() {
         line(out, &title, 164., 26.);
     }
-    if !hint.is_empty() {
+    if !listening && !hint.is_empty() {
         line(out, &hint, 201., 20.);
     }
     if !listening && !show_rows(m) {
@@ -3474,6 +2777,7 @@ fn button_mapper(out: &mut Scene, state: &State, assets: &Assets) {
         }
         return;
     }
+
     let (pinned, start, count) = m
         .panels
         .last()
@@ -3504,6 +2808,28 @@ fn button_mapper(out: &mut Scene, state: &State, assets: &Assets) {
         .draw(out, state, assets);
         y += pitch;
     }
+    if state.buttons.picking_app() {
+        let query = if state.text_input_active() && state.keyboard_field == TextField::MapperSearch
+        {
+            state.editing_display()
+        } else {
+            state.buttons.query().to_owned()
+        };
+        let mut title = language.t("mapperSearch").to_owned();
+        if !query.is_empty() {
+            title.push_str(" · ");
+            title.push_str(&query);
+        }
+        let (title, _) = assets.fit_line(&title, text(20.8, 550, -0.02), 960., 20.8);
+        Row::new(Target::MapperSearch, Rect::new(640., y, 1120., 60.), &title)
+            .icon(Some("search"))
+            .chevron(true)
+            .draw(out, state, assets);
+        y += pitch;
+        if !state.buttons.has_results() {
+            line(out, language.t("mapperNoMatches"), y, 20.);
+        }
+    }
     // The runtime scrolls back to the first key when selecting Settings (index 0).
     // Keep the last keys in view when navigating down to the footer instead.
     let start = if root
@@ -3529,28 +2855,16 @@ fn button_mapper(out: &mut Scene, state: &State, assets: &Assets) {
             | magic_mapper_runtime::editor::Op::App(_) => String::new(),
             _ => state.buttons.detail(m, index, language),
         };
-        if crate::button_mapper::disabled(m, index) {
-            let rect = Rect::new(640., y, 1120., 60.);
-            settings_surface(out, rect, 48.);
-            out.text(
-                format!("{title} · {detail}"),
-                Rect::new(664.2, y + 15.44, 1070., 29.12),
-                text(20.8, 550, -0.02),
-                c(0xeeeeee, 0.48),
-                false,
-            );
-            y += pitch;
-            continue;
-        }
         mapper_row(
             out,
             state,
             assets,
             Target::Choice(index),
             y,
+            crate::button_mapper::app_id(item),
             &title,
             &detail,
-            chevron(item),
+            chevron(m, item),
         );
         y += pitch;
     }
@@ -3567,10 +2881,20 @@ fn mapper_row(
     assets: &Assets,
     target: Target,
     y: f32,
+    app_id: Option<&str>,
     title: &str,
     detail: &str,
     chevron: bool,
 ) {
+    let app = app_id.and_then(|id| state.inventory.apps.iter().find(|app| app.id == id));
+    let icon = (app_id == Some(crate::platform::APP_ID)).then_some("luma-mark");
+    let offset = if app.is_some() {
+        80.
+    } else if icon.is_some() {
+        40.
+    } else {
+        0.
+    };
     let title = title
         .chars()
         .take(140)
@@ -3584,16 +2908,22 @@ fn mapper_row(
     let (title, _) = assets.fit_line(
         &title,
         text(20.8, 550, -0.02),
-        if detail.is_empty() { 1010. } else { 490. },
+        if detail.is_empty() {
+            1010. - offset
+        } else {
+            490.
+        },
         20.8,
     );
     let (detail, _) = assets.fit_line(
         &detail,
         text(18.4, 450, 0.),
-        mapper_detail_width(assets, &title) - 2.,
+        mapper_detail_width(assets, &title) - offset - 2.,
         18.4,
     );
-    Row::new(target, Rect::new(640., y, 1120., 60.), &title)
+    let mut row = Row::new(target, Rect::new(640., y, 1120., 60.), &title);
+    row.app = app;
+    row.icon(icon)
         .value((!detail.is_empty()).then_some(detail.as_str()))
         .chevron(chevron)
         .draw(out, state, assets);
@@ -3613,6 +2943,7 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets, now: Offset
                 | Subpage::WeatherIcons
                 | Subpage::Attributions
                 | Subpage::Shortcuts
+                | Subpage::ShortcutEdit { .. }
                 | Subpage::Greeting
                 | Subpage::Clock
                 | Subpage::WebAccess
@@ -3628,6 +2959,7 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets, now: Offset
                 Subpage::WeatherIcons => weather_icon_settings(out, state, assets),
                 Subpage::Attributions => attributions(out, state, assets),
                 Subpage::Shortcuts => shortcut_settings(out, state, assets),
+                Subpage::ShortcutEdit { draft, .. } => endpoint_settings(out, state, assets, draft),
                 Subpage::Greeting => greeting_settings(out, state, assets),
                 Subpage::Clock => clock_settings(out, state, assets),
                 Subpage::WebAccess => web_access_settings(out, state, assets, now),
@@ -3786,6 +3118,7 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets, now: Offset
             | Subpage::WeatherIcons
             | Subpage::Attributions
             | Subpage::Shortcuts
+            | Subpage::ShortcutEdit { .. }
             | Subpage::Greeting
             | Subpage::Clock
             | Subpage::WebAccess
@@ -4334,6 +3667,12 @@ fn widget_preview_top(_state: &State) -> f32 {
 
 fn widget_label(state: &State, widget: HomeWidget) -> String {
     let detail = match widget.kind() {
+        HomeWidget::Shortcut(i) => state.preferences.shortcut(i).map(|t| t.title.clone()),
+        HomeWidget::Lua(i) => state
+            .preferences
+            .lua_widgets
+            .get(&i)
+            .map(|w| w.manifest.name.clone()),
         HomeWidget::Weather => state
             .preferences
             .weather_settings(widget)
@@ -4452,17 +3791,11 @@ fn widget_grid(out: &mut Scene, state: &State, assets: &Assets, moving: Option<H
             );
             out.ring(rect, 8.);
             if state.preferences.widget_at(position).is_none()
-                && HomeWidget::ALL
-                    .into_iter()
-                    .any(|widget| state.preferences.available_widget(widget).is_some())
+                && !state.widget_choices(false).is_empty()
             {
-                out.text(
-                    "+",
-                    Rect::new(rect.x, rect.y + (rect.h - 32.) / 2., rect.w, 32.),
-                    text(28., 500, 0.),
-                    WHITE,
-                    true,
-                );
+                let (x, y) = rect.center();
+                out.shape(Rect::new(x - 9., y - 1.5, 18., 3.), 1.5, WHITE);
+                out.shape(Rect::new(x - 1.5, y - 9., 3., 18.), 1.5, WHITE);
             }
         }
         return;
@@ -4837,7 +4170,11 @@ fn web_access_settings(out: &mut Scene, state: &State, assets: &Assets, now: Off
     for (index, device) in state.web_devices.iter().enumerate() {
         let seen = device.last_seen.max(device.paired);
         let details = language.format(
-            "webDeviceDetails",
+            if device.verified {
+                "webDeviceDetails"
+            } else {
+                "webDeviceSaved"
+            },
             &[
                 ("paired", &timestamp(device.paired)),
                 ("seen", &timestamp(seen)),
@@ -4866,6 +4203,52 @@ fn web_access_settings(out: &mut Scene, state: &State, assets: &Assets, now: Off
             language.t("webRevokeAll"),
         )
         .icon(Some("circle-minus"))
+        .draw(out, state, assets);
+    }
+}
+
+fn endpoint_settings(
+    out: &mut Scene,
+    state: &State,
+    assets: &Assets,
+    draft: &crate::model::CustomTile,
+) {
+    let lang = state.preferences.language;
+    let icon = draft.icon();
+    let icon_key = crate::model::TILE_ICONS
+        .iter()
+        .find(|(id, _)| *id == icon)
+        .unwrap()
+        .1;
+    for (index, (target, label, value)) in [
+        (Target::ShortcutName, "tileName", draft.title.as_str()),
+        (Target::ShortcutUrl, "tileUrl", draft.url.as_str()),
+        (
+            Target::ShortcutMethod,
+            "requestMethod",
+            draft.method.label(),
+        ),
+        (Target::ShortcutIcon, "icon", lang.t(icon_key)),
+        (Target::SaveShortcut, "webSave", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let value = if state.text_input_active() && state.keyboard_field.target() == target {
+            state.editing_display()
+        } else {
+            value.to_string()
+        };
+        let (value, _) = assets.fit_line(&value, text(18.4, 450, 0.), 520., 18.4);
+        let mark = (target == Target::ShortcutIcon).then_some(icon);
+        Row::setting(
+            target,
+            164.8 + index as f32 * 84. - state.scroll,
+            lang.t(label),
+        )
+        .value(Some(&value))
+        .icon(mark)
+        .chevron(index < 4)
         .draw(out, state, assets);
     }
 }
@@ -5107,22 +4490,41 @@ fn empty(out: &mut Scene, state: &State, assets: &Assets, content: EmptyState<'_
 }
 
 fn widget_menu(out: &mut Scene, state: &State, assets: &Assets, cell: usize, catalog: bool) {
+    // Leave room for both navigation rows on intermediate pages.
+    use crate::state::WIDGET_PAGE as PAGE;
     let language = state.preferences.language;
     let widget =
         WidgetPosition::from_cell(cell).and_then(|position| state.preferences.widget_at(position));
     let mut actions = Vec::new();
+    let (offset, shortcuts) = match state.overlay {
+        Some(Overlay::WidgetCatalog {
+            offset, shortcuts, ..
+        }) => (offset, shortcuts),
+        _ => (0, false),
+    };
+    let mut total = 0;
     if catalog {
-        for widget in HomeWidget::ALL
-            .into_iter()
-            .filter_map(|widget| state.preferences.available_widget(widget))
-        {
-            actions.push((Target::AddWidget(widget), widget.key(), "grid"));
+        let available = state.widget_choices(shortcuts);
+        total = available.len();
+        if offset > 0 {
+            actions.push((Target::WidgetPage(offset.saturating_sub(PAGE)), "", "left"));
+        }
+        for target in available.iter().skip(offset).take(PAGE) {
+            let key = match target {
+                Target::AddWidget(widget) => widget.key(),
+                Target::NewShortcut => "newTile",
+                _ => "invokeEndpoint",
+            };
+            actions.push((target.clone(), key, "grid"));
+        }
+        if available.len() > offset + PAGE {
+            actions.push((Target::WidgetPage(offset + PAGE), "", "right"));
         }
     } else if let Some(widget) = widget {
-        actions.extend([
-            (Target::ConfigureWidget(widget), "configure", "settings"),
-            (Target::MoveWidget(widget), "move", "left"),
-        ]);
+        if !matches!(widget, HomeWidget::Lua(_)) {
+            actions.push((Target::ConfigureWidget(widget), "configure", "settings"));
+        }
+        actions.push((Target::MoveWidget(widget), "move", "left"));
         if widget.kind() == HomeWidget::Weather {
             actions.push((Target::WeatherSize, "widgetSize", "grid"));
         }
@@ -5170,6 +4572,8 @@ fn widget_menu(out: &mut Scene, state: &State, assets: &Assets, cell: usize, cat
     out.border(panel, 27.2, 1., c(0xffffff, 0.12));
     let title = language.t(if empty {
         "allWidgetsAdded"
+    } else if shortcuts {
+        "invokeEndpoint"
     } else if catalog {
         "addWidget"
     } else {
@@ -5206,7 +4610,13 @@ fn widget_menu(out: &mut Scene, state: &State, assets: &Assets, cell: usize, cat
                 c(0xffffff, if focused { 0.96 } else { 0.10 })
             },
         );
-        let label = if target == Target::WeatherSize {
+        let label = if let Target::WidgetPage(offset) = target {
+            format!("{} – {}", offset + 1, (offset + PAGE).min(total))
+        } else if let Target::AddWidget(widget @ (HomeWidget::Lua(_) | HomeWidget::Shortcut(_))) =
+            &target
+        {
+            widget_label(state, *widget)
+        } else if target == Target::WeatherSize {
             format!(
                 "{} · {}",
                 language.t(key),
@@ -5624,10 +5034,13 @@ fn keyboard(out: &mut Scene, state: &State, assets: &Assets) {
             TextField::Location => language.t("cityPostcode"),
             TextField::InputName => language.t("inputName"),
             TextField::GreetingName => language.t("name"),
+            TextField::ShortcutName => language.t("tileName"),
+            TextField::ShortcutUrl => language.t("tileUrl"),
             TextField::GuestWifiSsid => language.t("guestWifiSsid"),
             TextField::GuestWifiPassword => language.t("guestWifiPassword"),
             TextField::Market(_) => language.t("marketSymbol"),
             TextField::StockSearch => language.t("stockSearch"),
+            TextField::MapperSearch => language.t("mapperSearch"),
         },
         Rect::new(389., 324., 1000., 44.),
         text(37.6, 500, -0.055).leading(1.1),

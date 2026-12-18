@@ -10,6 +10,7 @@ use serde::Serialize;
 use std::time::{Duration, Instant};
 
 pub const WIDGETS_SECTION: usize = 2;
+pub const WIDGET_PAGE: usize = 7;
 pub const SYSTEM_SECTION: usize = 3;
 /// Settings › Control Center › Device Pairing.
 pub const WEB_ACCESS_SETTING: usize = 17;
@@ -184,6 +185,7 @@ pub enum Page {
 pub enum Target {
     MarketSymbol(HomeWidget),
     StockSearch,
+    MapperSearch,
     StockResult(String),
     MarketCurrency,
     Nav(usize),
@@ -215,6 +217,15 @@ pub enum Target {
     WidgetReset,
     OpenDrawer,
     AddWidget(HomeWidget),
+    WidgetPage(usize),
+    ShortcutCatalog,
+    NewShortcut,
+    ShortcutName,
+    ShortcutUrl,
+    ShortcutMethod,
+    ShortcutIcon,
+    SaveShortcut,
+    HomeShortcut(String),
     ConfigureWidget(HomeWidget),
     RemoveWidget(HomeWidget),
     MoveWidget(HomeWidget),
@@ -305,24 +316,51 @@ pub struct Control {
 
 #[derive(Clone, Debug)]
 pub enum Overlay {
-    UpdateConfirmation { version: String },
-    MapperReset { index: usize },
+    UpdateConfirmation {
+        version: String,
+    },
+    MapperReset {
+        index: usize,
+    },
     Inputs,
     Settings,
-    Options { id: String, restore: Target },
-    Delete { id: String, restore: Target },
-    Recents { restore: Target },
+    Options {
+        id: String,
+        restore: Target,
+    },
+    Delete {
+        id: String,
+        restore: Target,
+    },
+    Recents {
+        restore: Target,
+    },
     Keyboard,
     SystemKeyboard,
     HardwareKeyboard,
     WallpaperUpload,
     TileEditor,
     WebAccessPair,
-    GuestWifi { session: crate::companion::Session },
-    BackgroundOptions { id: String, restore: Target },
-    BackgroundDelete { id: String, restore: Target },
-    WidgetOptions { cell: usize },
-    WidgetCatalog { cell: usize, restore: Target },
+    GuestWifi {
+        session: crate::companion::Session,
+    },
+    BackgroundOptions {
+        id: String,
+        restore: Target,
+    },
+    BackgroundDelete {
+        id: String,
+        restore: Target,
+    },
+    WidgetOptions {
+        cell: usize,
+    },
+    WidgetCatalog {
+        shortcuts: bool,
+        cell: usize,
+        restore: Target,
+        offset: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -334,6 +372,11 @@ pub enum Subpage {
     Weather,
     Shortcuts,
     FavoriteRows,
+    ShortcutEdit {
+        cell: usize,
+        #[serde(skip)]
+        draft: CustomTile,
+    },
     Clock,
     ClockFormat,
     TimeFormat,
@@ -357,18 +400,23 @@ pub enum Subpage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub enum TextField {
+    ShortcutName,
+    ShortcutUrl,
     GuestWifiSsid,
     GuestWifiPassword,
     GreetingName,
     Market(HomeWidget),
     StockSearch,
+    MapperSearch,
     Location,
     InputName,
 }
 
 impl TextField {
-    fn target(self) -> Target {
+    pub fn target(self) -> Target {
         match self {
+            TextField::ShortcutName => Target::ShortcutName,
+            TextField::ShortcutUrl => Target::ShortcutUrl,
             TextField::Location => Target::WeatherQuery,
             TextField::InputName => Target::InputRename,
             TextField::GreetingName => Target::GreetingName,
@@ -376,6 +424,7 @@ impl TextField {
             TextField::GuestWifiPassword => Target::GuestWifiPassword,
             TextField::Market(kind) => Target::MarketSymbol(kind),
             TextField::StockSearch => Target::StockSearch,
+            TextField::MapperSearch => Target::MapperSearch,
         }
     }
 }
@@ -460,6 +509,8 @@ pub struct State {
     pub extra_weather: Vec<weather::Weather>,
     pub stock_search: crate::markets::StockSearch,
     pub markets: crate::markets::Markets,
+    pub lua_cards: crate::widgets::Cards,
+    pub builtin_cards: crate::widgets::Builtins,
     pub page: Page,
     pub focus: Target,
     pub inventory: Inventory,
@@ -585,6 +636,8 @@ impl State {
             panel_started: None,
             weather: weather::Weather::default(),
             markets: crate::markets::Markets::default(),
+            lua_cards: Default::default(),
+            builtin_cards: Default::default(),
             stock_search: Default::default(),
             active_weather: HomeWidget::Weather,
             widget_position_cell: 0,
@@ -887,7 +940,7 @@ impl State {
 
     pub fn open(&mut self, index: usize) {
         self.stock_search = Default::default();
-        self.buttons.model = None;
+        self.buttons.leave();
         self.weather.cancel_search();
         let previous_page = self.page;
         let previous_drawer_scroll = self.drawer_scroll();
@@ -1059,7 +1112,6 @@ impl State {
     pub fn record_app_launch(&mut self, id: &str) -> Vec<Effect> {
         if !self.inventory.apps.iter().any(|app| app.id == id)
             || crate::scroll_preview::is_placeholder(id)
-            || self.preferences.custom_tile(id).is_some()
         {
             return vec![];
         }
@@ -1376,9 +1428,39 @@ impl State {
         }
     }
 
+    fn refresh_mapper_apps(&mut self) {
+        if !self.buttons.has_pickers() && !self.web_buttons.has_pickers() {
+            return;
+        }
+        let launch = self.mapper_apps(false);
+        let rules = self.mapper_apps(true);
+        self.web_buttons.refresh_apps(&launch, &rules);
+        let depth = self.buttons.model.as_ref().map(|m| m.panels.len());
+        if self.buttons.refresh_apps(&launch, &rules) && self.editing_mapper() {
+            if self.text_input_active() {
+                if self.keyboard_field != TextField::MapperSearch
+                    || (self.buttons.picking_app()
+                        && depth == self.buttons.model.as_ref().map(|m| m.panels.len()))
+                {
+                    return;
+                }
+                // The picker owning the draft disappeared. Do not apply it to its parent.
+                self.finish_text_input();
+            }
+            if self.buttons.picking_app() && !self.buttons.has_results() {
+                self.focus = Target::MapperSearch;
+            } else {
+                self.button_focus();
+            }
+        }
+    }
+
     pub fn set_inventory(&mut self, next: Inventory, warning: Option<String>) {
         self.inventory.apps = next.apps;
-        self.sync_custom_tiles();
+        self.inventory
+            .apps
+            .retain(|app| !app.id.starts_with(CUSTOM_TILE_PREFIX));
+        self.refresh_mapper_apps();
         if let Some(warning) = warning {
             self.notify(warning);
         } else {
@@ -1422,15 +1504,9 @@ impl State {
     /// Homebrew service that reads the inventory can take longer than one request allows. While
     /// no apps are shown yet, the screen keeps loading and the caller retries after the returned
     /// delay; the error and its Retry button only appear once those retries are used up.
-    /// Custom tiles come from preferences, not the TV, so they don't count as loaded apps.
     pub fn inventory_failed(&mut self, error: String) -> Option<Duration> {
         self.dirty = true;
-        let no_tv_apps = self
-            .inventory
-            .apps
-            .iter()
-            .all(|app| app.id.starts_with(CUSTOM_TILE_PREFIX));
-        if no_tv_apps && self.inventory_failures < INVENTORY_RETRIES {
+        if self.inventory.apps.is_empty() && self.inventory_failures < INVENTORY_RETRIES {
             self.inventory_failures += 1;
             return Some(INVENTORY_RETRY_DELAY);
         }
@@ -1440,18 +1516,12 @@ impl State {
         None
     }
 
-    /// Custom webhook tiles are never read from the TV. They are merged into
-    /// the inventory on every refresh and edit, so favoriting, hiding and
-    /// search treat them like any other app.
-    pub fn sync_custom_tiles(&mut self) {
-        self.inventory
-            .apps
-            .retain(|app| !app.id.starts_with(CUSTOM_TILE_PREFIX));
-        self.inventory.apps.extend(self.preferences.custom_apps());
-        self.dirty = true;
-    }
-
     pub fn reconcile_focus(&mut self) {
+        if let Target::HomeShortcut(id) = &self.focus
+            && !self.preferences.shortcut_visible(id)
+        {
+            self.focus = self.first_content();
+        }
         if self.page == Page::Home {
             self.scroll_favorites(0.);
         }
@@ -1493,6 +1563,13 @@ impl State {
                 .apps()
                 .get(self.dock_layout().index(self.first_dock_column(), 0))
                 .map(|app| Target::App(app.id.clone()))
+                .or_else(|| {
+                    self.preferences
+                        .shortcut_widgets
+                        .values()
+                        .find(|s| s.enabled)
+                        .map(|s| Target::HomeShortcut(s.id.clone()))
+                })
                 .unwrap_or(if self.error.is_some() {
                     Target::Retry
                 } else if self.preferences.weather_visible()
@@ -1551,8 +1628,10 @@ impl State {
             if self.subpage == Some(Subpage::WeatherLocation) {
                 self.weather.cancel_search();
             }
-            if self.section == REMOTE_SECTION && section != REMOTE_SECTION {
-                self.buttons.model = None;
+            if section == REMOTE_SECTION {
+                self.buttons.enter_remote();
+            } else if self.section == REMOTE_SECTION {
+                self.buttons.leave();
             }
             self.section = section;
             self.stock_search = Default::default();
@@ -1655,7 +1734,9 @@ impl State {
             if self.section == REMOTE_SECTION
                 && (section != REMOTE_SECTION || self.buttons.nested())
             {
-                self.buttons.model = None;
+                self.buttons.leave();
+            } else if section == REMOTE_SECTION {
+                self.buttons.enter_remote();
             }
             self.section = section;
             self.stock_search = Default::default();
@@ -1759,7 +1840,10 @@ impl State {
     pub fn web_private(&self) -> bool {
         (self.subpage == Some(Subpage::WebAccess) && !self.whole_tv_ready())
             || self.editing_mapper()
-            || matches!(self.subpage, Some(Subpage::GuestWifi | Subpage::Shortcuts))
+            || matches!(
+                self.subpage,
+                Some(Subpage::GuestWifi | Subpage::Shortcuts | Subpage::ShortcutEdit { .. })
+            )
             || matches!(
                 self.overlay,
                 Some(
@@ -1812,6 +1896,9 @@ impl State {
                 | Target::Widget(2)
                 | Target::UploadWallpaper
                 | Target::TileEditor
+                | Target::NewShortcut
+                | Target::ShortcutCatalog
+                | Target::ConfigureWidget(HomeWidget::Shortcut(_))
                 | Target::WebAccessToggle
                 | Target::TvRemoteToggle
                 | Target::WebAccessPair
@@ -1858,14 +1945,10 @@ impl State {
         vec![]
     }
 
-    /// Opens an app or sends a shortcut tile chosen on a paired phone or computer, as selecting
-    /// it on Home does.
+    /// Opens an app or input chosen on a paired phone or computer.
     pub fn web_launch(&mut self, id: &str) -> Vec<Effect> {
         if self.launching || self.web_private() {
             return vec![];
-        }
-        if let Some(tile) = self.preferences.custom_tile(id).cloned() {
-            return self.send_tile(tile);
         }
         if self.inventory.apps.iter().any(|app| app.id == id)
             || self.inventory.inputs.iter().any(|input| input.id == id)
@@ -1973,15 +2056,38 @@ impl State {
         self.dirty = true;
     }
 
+    pub fn widget_choices(&self, shortcuts: bool) -> Vec<Target> {
+        let mut choices = Vec::new();
+        let can_create = self.preferences.custom_tiles.len() < crate::model::TILE_LIMIT;
+        if shortcuts && can_create {
+            choices.push(Target::NewShortcut);
+        }
+        let mut show_shortcuts = can_create;
+        for widget in self.preferences.addable_widgets() {
+            let shortcut = matches!(widget, HomeWidget::Shortcut(_));
+            show_shortcuts |= shortcut;
+            if shortcuts == shortcut {
+                choices.push(Target::AddWidget(widget));
+            }
+        }
+        if !shortcuts && show_shortcuts {
+            choices.push(Target::ShortcutCatalog);
+        }
+        choices
+    }
+
     fn open_widget_catalog(&mut self, cell: usize) {
         self.overlay = Some(Overlay::WidgetCatalog {
+            shortcuts: false,
             cell,
+            offset: 0,
             restore: self.focus.clone(),
         });
-        self.focus = HomeWidget::ALL
+        self.focus = self
+            .widget_choices(false)
             .into_iter()
-            .find_map(|kind| self.preferences.available_widget(kind))
-            .map_or(Target::CloseDialog, Target::AddWidget);
+            .next()
+            .unwrap_or(Target::CloseDialog);
         self.panel_started = (!self.preferences.reduced_motion).then(Instant::now);
     }
 
@@ -2068,6 +2174,7 @@ impl State {
                     .widget_position(HomeWidget::Favorites)
                     .cell(),
             ),
+            Some(Subpage::ShortcutEdit { cell, .. }) => Target::WidgetCell(cell),
             Some(Subpage::Clock) => Target::Setting(1),
             Some(Subpage::ClockFormat) => {
                 self.subpage = Some(Subpage::Clock);
@@ -2136,6 +2243,7 @@ impl State {
         };
         use magic_mapper_runtime::editor::Request as MapperRequest;
         let status = matches!(job.request, MapperRequest::Status);
+        let job_request_is_apps = matches!(job.request, MapperRequest::Apps);
         let reset = job.reset.is_some();
         let reset_applied = reset && reply.as_ref().is_ok_and(|r| r["stale"] != true);
         let lifecycle = reset_applied
@@ -2151,6 +2259,18 @@ impl State {
                 job.request,
                 MapperRequest::Import(_) | MapperRequest::Configure(_)
             );
+        let settings_change = matches!(job.request, MapperRequest::Settings(_));
+        let shortcut = reply
+            .as_ref()
+            .ok()
+            .and_then(|r| r["shortcut"].as_str())
+            .filter(|&value| {
+                value == "conflict"
+                    || crate::web_settings::SHORTCUT_OPTIONS
+                        .iter()
+                        .any(|&(key, _)| key == value)
+            })
+            .map(str::to_owned);
         // Leaving the originating menu cannot undo a completed reset. Invalidate
         // the other editor and shortcut even if this session has since closed.
         let current = session.complete(job, reply);
@@ -2165,8 +2285,18 @@ impl State {
                 self.web_buttons.model = None;
             }
         }
-        if refresh && self.shortcut != "busy" {
-            self.shortcut = "unknown".into();
+        if paired && (refresh || settings_change) {
+            self.buttons.discard_prefetch();
+        }
+        if self.shortcut != "busy" {
+            if refresh {
+                self.shortcut = "unknown".into();
+            } else if status && !paired && self.buttons.shortcut_visible() {
+                self.shortcut = shortcut.unwrap_or_else(|| "unknown".into());
+            }
+        }
+        if !job_request_is_apps {
+            self.refresh_mapper_apps();
         }
         if !paired
             && self.remote_page()
@@ -2182,10 +2312,13 @@ impl State {
     }
 
     fn reset_tv_mapper(&mut self) {
+        if self.text_input_active() && self.keyboard_field == TextField::MapperSearch {
+            self.finish_text_input();
+        }
         if matches!(self.overlay, Some(Overlay::MapperReset { .. })) {
             self.back();
         }
-        self.buttons.model = None;
+        self.buttons.leave();
         if self.subpage == Some(Subpage::RemoteShortcut) {
             self.close_subpage();
         }
@@ -2217,9 +2350,7 @@ impl State {
         if let Target::Choice(i) = self.focus {
             if let Some(k) = &mut m.keyboard {
                 k.focus = i.min(k.keys().len() - 1);
-            } else if crate::button_mapper::visible_rows(m).any(|index| index == i)
-                && !crate::button_mapper::disabled(m, i)
-            {
+            } else if crate::button_mapper::visible_rows(m).any(|index| index == i) {
                 m.select(i);
             } else {
                 return vec![];
@@ -2233,6 +2364,7 @@ impl State {
             return vec![];
         }
         let pending = m.next.is_some();
+        self.buttons.trim_searches();
         self.button_focus();
         if pending {
             vec![Effect::ButtonMapper(false)]
@@ -2278,6 +2410,14 @@ impl State {
         self.dirty = true;
         if self.recents_open() {
             return self.recent_direction(direction);
+        }
+        if self.overlay.is_none()
+            && matches!(self.subpage, Some(Subpage::ShortcutEdit { .. }))
+            && matches!(self.focus, Target::ShortcutMethod | Target::ShortcutIcon)
+            && matches!(direction, Direction::Left | Direction::Right)
+        {
+            self.cycle_shortcut(matches!(direction, Direction::Left));
+            return vec![];
         }
         if self.overlay.is_none()
             && self.page == Page::Settings
@@ -2442,6 +2582,12 @@ impl State {
             return vec![];
         }
         if self.overlay.is_none() {
+            if self.page == Page::Home
+                && !matches!(self.focus, Target::App(_))
+                && self.navigate_home_widgets(screen_direction, controls)
+            {
+                return vec![];
+            }
             if self.focus == Target::OpenDrawer {
                 match direction {
                     Direction::Down => return self.activate(),
@@ -2582,7 +2728,9 @@ impl State {
                     if let Some(next) = layout.neighbor(index, apps.len(), direction) {
                         self.focus(Target::App(apps[next].id.clone()), controls);
                     } else if matches!(direction, Direction::Up) {
-                        self.focus(self.above_dock(layout.position(index).0), controls);
+                        if !self.navigate_home_widgets(screen_direction, controls) {
+                            self.focus(self.above_dock(layout.position(index).0), controls);
+                        }
                     } else if matches!(direction, Direction::Down) && !self.drawer_apps().is_empty()
                     {
                         let column = layout
@@ -2693,6 +2841,21 @@ impl State {
                 return vec![];
             }
             if self.editing_mapper() {
+                if self.buttons.picking_app() {
+                    if self.focus == Target::MapperSearch {
+                        match direction {
+                            Direction::Left => return self.back(),
+                            Direction::Right => return self.activate(),
+                            Direction::Down if self.buttons.has_results() => self.button_focus(),
+                            _ => {}
+                        }
+                        return vec![];
+                    }
+                    if self.focus == Target::Choice(0) && matches!(direction, Direction::Up) {
+                        self.focus = Target::MapperSearch;
+                        return vec![];
+                    }
+                }
                 if self.buttons.shortcut_visible()
                     && let Some(m) = &self.buttons.model
                 {
@@ -3168,6 +3331,73 @@ impl State {
         vec![]
     }
 
+    // Route through interactive grid cells between the header and the dock.
+    // Screen coordinates already reflect RTL. Keep the existing routes when
+    // there are no shortcuts, including the default weather setup action.
+    fn navigate_home_widgets(&mut self, direction: Direction, controls: &[Control]) -> bool {
+        if !controls
+            .iter()
+            .any(|c| matches!(c.target, Target::HomeShortcut(_)))
+        {
+            return false;
+        }
+        let Some(current) = controls.iter().find(|c| c.target == self.focus) else {
+            return false;
+        };
+        let (x, y) = current.rect.center();
+        let inside = matches!(
+            self.focus,
+            Target::HomeShortcut(_) | Target::WeatherConfigure | Target::ConfigureWidget(_)
+        );
+        if !inside
+            && !matches!(
+                (&self.focus, direction),
+                (Target::App(_) | Target::OpenDrawer, Direction::Up)
+                    | (
+                        Target::Input(_) | Target::InputsMenu | Target::SettingsMenu,
+                        Direction::Down
+                    )
+            )
+        {
+            return false;
+        }
+        let next = controls
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.target,
+                    Target::HomeShortcut(_) | Target::WeatherConfigure | Target::ConfigureWidget(_)
+                )
+            })
+            .filter_map(|c| {
+                let (cx, cy) = c.rect.center();
+                let (along, across) = match direction {
+                    Direction::Up => (y - cy, (cx - x).abs()),
+                    Direction::Down => (cy - y, (cx - x).abs()),
+                    Direction::Left => (x - cx, (cy - y).abs()),
+                    Direction::Right => (cx - x, (cy - y).abs()),
+                };
+                (along > 1.).then_some((&c.target, along + across * 0.4))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((target, _)) = next {
+            self.focus(target.clone(), controls);
+        } else if inside {
+            match direction {
+                Direction::Up => self.focus(self.first_input_target(), controls),
+                Direction::Down if self.dock_apps().is_empty() => {
+                    self.open(1);
+                    self.focus = self.first_content();
+                }
+                Direction::Down => self.focus(self.first_content(), controls),
+                _ => {}
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+
     pub fn context_click(&mut self) -> Vec<Effect> {
         if self.overlay.is_none() && matches!(self.focus, Target::Setting(REMOTE_SHORTCUT_ROW)) {
             return self.activate();
@@ -3213,15 +3443,17 @@ impl State {
     }
 
     pub fn button_mapper_due(&mut self) -> Option<Effect> {
-        if !self.remote_page() || self.buttons.model.is_some() {
+        if self.page != Page::Settings
+            || self.subpage.is_some()
+            || !self.buttons.prepare(self.section == REMOTE_SECTION)
+        {
             return None;
         }
-        self.buttons.open();
         self.dirty = true;
         Some(Effect::ButtonMapper(false))
     }
 
-    pub fn rule_apps(&self) -> serde_json::Value {
+    pub fn mapper_apps(&self, rule: bool) -> serde_json::Value {
         let mut apps: Vec<_> = self
             .inventory
             .apps
@@ -3232,14 +3464,24 @@ impl State {
                     && !app.id.starts_with("luma.usb.")
                     && !app.id.starts_with(crate::model::CUSTOM_TILE_PREFIX)
             })
-            .map(|app| (&app.id, &app.title))
+            .map(|app| (app.id.as_str(), app.title.as_str()))
             .collect();
+        if !rule {
+            apps.push((crate::platform::APP_ID, "Luma"));
+        }
         apps.sort_by_cached_key(|(_, name)| name.to_lowercase());
-        let rows: Vec<_> = apps
-            .into_iter()
-            .map(|(id, title)| serde_json::json!({"id":id,"title":title}))
-            .collect();
-        serde_json::json!({"apps":rows})
+        // Search the same duplicate labels the companion displays. Keep the
+        // original titles in the editor for saved launch actions.
+        let mut labels = crate::button_mapper::picker_labels(&self.inventory);
+        let mut duplicates = serde_json::Map::new();
+        let mut rows = Vec::with_capacity(apps.len());
+        for (id, title) in apps {
+            if let Some(Some(label)) = labels.remove(id) {
+                duplicates.insert(id.to_owned(), label.into());
+            }
+            rows.push(serde_json::json!({"id":id,"title":title}));
+        }
+        serde_json::json!({"apps":rows, "labels":duplicates})
     }
 
     fn request_shortcut(&mut self, button: &str) -> Vec<Effect> {
@@ -3257,6 +3499,7 @@ impl State {
     }
 
     pub fn shortcut_response(&mut self, result: Result<String, String>) {
+        self.buttons.discard_prefetch();
         self.shortcut = result.unwrap_or_else(|_| "unavailable".into());
         if matches!(self.shortcut.as_str(), "blocked" | "inactive") {
             self.reset_tv_mapper();
@@ -3367,6 +3610,7 @@ impl State {
         self.preferences.favorites = Some(favorites);
         self.preferences.hidden.retain(|item| item != &id);
         self.inventory.apps.retain(|app| app.id != id);
+        self.refresh_mapper_apps();
         if matches!(&self.overlay, Some(Overlay::Delete { id: current, .. } | Overlay::Options { id: current, .. }) if current == &id)
         {
             self.overlay = None;
@@ -3411,10 +3655,10 @@ impl State {
         }
         if self.hardware_editing() {
             let mut draft = self.editing_text().to_owned();
-            let limit = if self.keyboard_field == TextField::Location {
-                120
-            } else {
-                INPUT_NAME_LIMIT
+            let limit = match self.keyboard_field {
+                TextField::Location => 120,
+                TextField::ShortcutUrl => crate::model::TILE_URL_LIMIT,
+                _ => INPUT_NAME_LIMIT,
             };
             self.text_editor.insert(&mut draft, text, limit);
             self.set_editing_text(draft);
@@ -3433,10 +3677,10 @@ impl State {
                 let length = self.input_name.chars().count();
                 self.input_name.extend(
                     text.chars().filter(|c| !c.is_control()).take(
-                        (if matches!(self.keyboard_field, TextField::GuestWifiPassword) {
-                            63usize
-                        } else {
-                            INPUT_NAME_LIMIT
+                        (match self.keyboard_field {
+                            TextField::GuestWifiPassword => 63usize,
+                            TextField::ShortcutUrl => crate::model::TILE_URL_LIMIT,
+                            _ => INPUT_NAME_LIMIT,
                         })
                         .saturating_sub(length),
                     ),
@@ -3483,11 +3727,14 @@ impl State {
         }
         match self.focus {
             Target::WeatherQuery => Some(TextField::Location),
+            Target::ShortcutName => Some(TextField::ShortcutName),
+            Target::ShortcutUrl => Some(TextField::ShortcutUrl),
             Target::InputRename => Some(TextField::InputName),
             Target::GreetingName => Some(TextField::GreetingName),
             Target::GuestWifiSsid => Some(TextField::GuestWifiSsid),
             Target::GuestWifiPassword => Some(TextField::GuestWifiPassword),
             Target::MarketSymbol(kind) => Some(TextField::Market(kind)),
+            Target::MapperSearch => Some(TextField::MapperSearch),
             Target::StockSearch => Some(TextField::StockSearch),
             _ => None,
         }
@@ -3503,6 +3750,16 @@ impl State {
             };
             self.keyboard_field = field;
             self.input_name = match field {
+                TextField::ShortcutName | TextField::ShortcutUrl => {
+                    let Some(Subpage::ShortcutEdit { draft, .. }) = &self.subpage else {
+                        return false;
+                    };
+                    if field == TextField::ShortcutName {
+                        draft.title.clone()
+                    } else {
+                        draft.url.clone()
+                    }
+                }
                 TextField::GuestWifiSsid => self.preferences.guest_wifi_ssid.clone(),
                 TextField::GuestWifiPassword => self.preferences.guest_wifi_password.clone(),
                 TextField::GreetingName => self.preferences.greeting_name.clone(),
@@ -3517,6 +3774,7 @@ impl State {
                         String::new()
                     }
                 }
+                TextField::MapperSearch => self.buttons.query().to_owned(),
                 TextField::StockSearch => self.stock_search.query.clone(),
                 TextField::Market(kind) => crate::markets::settings(&self.preferences, kind)
                     .symbol
@@ -3583,6 +3841,14 @@ impl State {
 
     // Only Enter or Done authorizes sending a query to the provider.
     pub fn submit_text_input(&mut self) -> Vec<Effect> {
+        if self.text_input_active() && self.keyboard_field == TextField::MapperSearch {
+            self.buttons.filter_apps(self.input_name.trim());
+            let effects = self.finish_text_input();
+            if self.buttons.has_results() {
+                self.button_focus();
+            }
+            return effects;
+        }
         if self.text_input_active() && self.keyboard_field == TextField::StockSearch {
             self.stock_search
                 .submit(std::mem::take(&mut self.input_name));
@@ -3603,6 +3869,15 @@ impl State {
     }
 
     fn commit_text_input(&mut self) -> Vec<Effect> {
+        if let Some(Subpage::ShortcutEdit { draft, .. }) = &mut self.subpage {
+            match self.keyboard_field {
+                TextField::ShortcutName => draft.title = clean_input_name(&self.input_name),
+                TextField::ShortcutUrl => draft.url = self.input_name.trim().to_owned(),
+                _ => {}
+            }
+            self.input_name.clear();
+            return vec![];
+        }
         if matches!(
             self.keyboard_field,
             TextField::GuestWifiSsid | TextField::GuestWifiPassword
@@ -3719,6 +3994,7 @@ impl State {
         }
         self.preferences.favorites = Some(next_favorites);
         self.preferences.hidden = next_hidden;
+        self.refresh_mapper_apps();
         self.reconcile_focus();
         self.dirty = true;
         vec![Effect::Save]
@@ -3789,7 +4065,7 @@ impl State {
     }
 
     /// A Home widget layout change from a paired phone or computer, with the TV's placement rules:
-    /// nothing overlaps or leaves the 6×4 grid, and removing keeps a widget's configuration.
+    /// nothing overlaps or leaves the 6×5 grid, and removing keeps a widget's configuration.
     pub fn apply_web_widget(&mut self, change: crate::web_settings::WidgetChange) -> Vec<Effect> {
         use crate::model::WidgetPosition;
         use crate::web_settings::WidgetChange;
@@ -3916,6 +4192,7 @@ impl State {
         for widget in weather {
             self.widget_weather_mut(widget).invalidate_forecast();
         }
+        self.reconcile_focus();
         self.dirty = true;
         vec![Effect::Save]
     }
@@ -3998,27 +4275,118 @@ impl State {
         vec![Effect::Save]
     }
 
-    /// Applies the tile list edited on a phone or computer. New tiles join
-    /// the end of the Home favorites and removed ones leave favorites and hidden apps.
-    pub fn replace_tiles(&mut self, tiles: Vec<CustomTile>) -> Vec<Effect> {
-        let removed: Vec<_> = self
-            .preferences
-            .custom_tiles
-            .iter()
-            .filter(|old| !tiles.iter().any(|tile| tile.id == old.id))
-            .map(|old| old.id.clone())
-            .collect();
-        for id in &removed {
-            self.preferences.remove_tile(id);
+    fn edit_shortcut(&mut self, cell: usize, draft: CustomTile) {
+        self.overlay = None;
+        self.subpage = Some(Subpage::ShortcutEdit { cell, draft });
+        self.focus = Target::ShortcutName;
+        self.scroll = 0.;
+        self.panel_started = None;
+    }
+
+    fn cycle_shortcut(&mut self, backward: bool) {
+        use crate::model::{TILE_ICONS, TileMethod};
+        let Some(Subpage::ShortcutEdit { draft, .. }) = &mut self.subpage else {
+            return;
+        };
+        if self.focus == Target::ShortcutMethod {
+            draft.method = match draft.method {
+                TileMethod::Post => TileMethod::Get,
+                TileMethod::Get => TileMethod::Post,
+            };
+        } else {
+            let current = TILE_ICONS
+                .iter()
+                .position(|(id, _)| *id == draft.icon())
+                .unwrap_or_default();
+            let step = if backward { TILE_ICONS.len() - 1 } else { 1 };
+            draft.icon = TILE_ICONS[(current + step) % TILE_ICONS.len()].0.into();
         }
-        let added: Vec<_> = tiles
+    }
+
+    fn save_shortcut(&mut self) -> Vec<Effect> {
+        use crate::model::{TILE_LIMIT, new_tile_id, valid_tile_url};
+        let Some(Subpage::ShortcutEdit { cell, mut draft }) = self.subpage.clone() else {
+            return vec![];
+        };
+        let lang = self.preferences.language;
+        if draft.title.is_empty() || draft.url.is_empty() {
+            self.focus = if draft.title.is_empty() {
+                Target::ShortcutName
+            } else {
+                Target::ShortcutUrl
+            };
+            self.notify(lang.t("tileIncomplete"));
+            return vec![];
+        }
+        if !draft.url.contains("://") {
+            draft.url = format!("http://{}", draft.url);
+        }
+        if !valid_tile_url(&draft.url) {
+            self.focus = Target::ShortcutUrl;
+            self.notify(lang.t("tileUrlInvalid"));
+            return vec![];
+        }
+        let new = draft.id.is_empty();
+        let tiles = &mut self.preferences.custom_tiles;
+        if new {
+            if tiles.len() >= TILE_LIMIT {
+                self.notify(lang.t("tileLimit"));
+                return vec![];
+            }
+            draft.id = new_tile_id(tiles, &draft.title);
+            tiles.push(draft.clone());
+        } else if let Some(tile) = tiles.iter_mut().find(|t| t.id == draft.id) {
+            *tile = draft.clone();
+        } else {
+            return vec![];
+        }
+        self.preferences.sanitize();
+        self.close_subpage();
+        if let Some((&slot, _)) = self
+            .preferences
+            .shortcut_widgets
             .iter()
-            .filter(|tile| self.preferences.custom_tile(&tile.id).is_none())
-            .map(|tile| tile.id.clone())
-            .collect();
+            .find(|(_, s)| s.id == draft.id)
+        {
+            let widget = HomeWidget::Shortcut(slot);
+            if new && let Some(position) = WidgetPosition::from_cell(cell) {
+                self.preferences.place_widget(widget, position);
+            }
+            if self.preferences.has_widget(widget) {
+                self.focus = Target::WidgetCell(self.preferences.widget_position(widget).cell());
+            }
+        }
+        vec![Effect::Save]
+    }
+
+    /// Keep widget placements across edits from either shortcut editor.
+    pub fn replace_tiles(&mut self, tiles: Vec<CustomTile>) -> Vec<Effect> {
+        if let Some(Subpage::ShortcutEdit { draft, .. }) = &self.subpage
+            && !draft.id.is_empty()
+            && self.preferences.custom_tile(&draft.id) != tiles.iter().find(|t| t.id == draft.id)
+        {
+            self.finish_text_input();
+            self.close_subpage();
+        }
         self.preferences.custom_tiles = tiles;
         self.preferences.sanitize();
-        self.sync_custom_tiles();
+        self.dirty = true;
+        if matches!(
+            self.subpage,
+            Some(Subpage::WidgetPosition(HomeWidget::Shortcut(_)))
+        ) {
+            self.close_subpage();
+        }
+        if matches!(
+            self.overlay,
+            Some(Overlay::WidgetOptions { .. } | Overlay::WidgetCatalog { .. })
+        ) {
+            if let Some(Overlay::WidgetCatalog { shortcuts, .. }) = &mut self.overlay {
+                *shortcuts = false;
+            }
+            self.back();
+        }
+        self.reconcile_focus();
         if let Target::Tile(id) | Target::TileRemove(id) | Target::TileTest(id) = &self.focus
             && self.preferences.custom_tile(id).is_none()
         {
@@ -4033,15 +4401,6 @@ impl State {
                 self.panel_started = None;
             }
             self.focus = Target::TileEditor;
-        }
-        if !added.is_empty() {
-            let mut favorites = self.preferences.favorites(&self.inventory.apps);
-            for id in added {
-                if self.preferences.custom_tile(&id).is_some() && !favorites.contains(&id) {
-                    favorites.push(id);
-                }
-            }
-            self.preferences.favorites = Some(favorites);
         }
         vec![Effect::Save]
     }
@@ -4142,13 +4501,16 @@ impl State {
             return vec![];
         }
         self.dirty = true;
-        if !self.managing_apps()
-            && let Target::App(id) | Target::DockApp(id) = &self.focus
-            && let Some(tile) = self.preferences.custom_tile(id).cloned()
-        {
-            return self.send_tile(tile);
-        }
         match self.focus.clone() {
+            Target::HomeShortcut(id) => {
+                if self.page == Page::Home
+                    && self.overlay.is_none()
+                    && self.preferences.shortcut_visible(&id)
+                    && let Some(tile) = self.preferences.custom_tile(&id).cloned()
+                {
+                    return self.send_tile(tile);
+                }
+            }
             Target::Nav(index) => self.open(if index == 2 { 0 } else { index }),
             Target::InputsMenu => {
                 self.overlay = Some(Overlay::Inputs);
@@ -4261,13 +4623,11 @@ impl State {
                 {
                     let id = id.clone();
                     self.back();
-                    if let Some(tile) = self.preferences.custom_tile(&id).cloned() {
-                        return self.send_tile(tile);
-                    }
                     return vec![Effect::Launch(id)];
                 }
             }
             Target::MarketSymbol(kind) => self.open_keyboard(TextField::Market(kind)),
+            Target::MapperSearch => self.open_keyboard(TextField::MapperSearch),
             Target::StockSearch => self.open_keyboard(TextField::StockSearch),
             Target::StockResult(symbol) => {
                 if let Some(Subpage::Market(kind)) = self.subpage
@@ -4440,7 +4800,11 @@ impl State {
                     .and_then(|position| self.preferences.widget_at(position))
                 {
                     self.overlay = Some(Overlay::WidgetOptions { cell });
-                    self.focus = Target::ConfigureWidget(widget);
+                    self.focus = if matches!(widget, HomeWidget::Lua(_)) {
+                        Target::MoveWidget(widget)
+                    } else {
+                        Target::ConfigureWidget(widget)
+                    };
                 } else {
                     self.open_widget_catalog(cell);
                 }
@@ -4456,6 +4820,48 @@ impl State {
             Target::WidgetReset => {
                 if self.preferences.reset_widgets() {
                     return vec![Effect::Save];
+                }
+            }
+            Target::ShortcutCatalog => {
+                let choices = self.widget_choices(true);
+                if let Some(Overlay::WidgetCatalog {
+                    cell,
+                    shortcuts,
+                    offset,
+                    ..
+                }) = &mut self.overlay
+                {
+                    if choices == [Target::NewShortcut] {
+                        let cell = *cell;
+                        self.edit_shortcut(cell, CustomTile::default());
+                    } else if let Some(first) = choices.into_iter().next() {
+                        *shortcuts = true;
+                        *offset = 0;
+                        self.focus = first;
+                    }
+                }
+            }
+            Target::NewShortcut => {
+                if let Some(Overlay::WidgetCatalog {
+                    cell,
+                    shortcuts: true,
+                    ..
+                }) = self.overlay
+                {
+                    self.edit_shortcut(cell, CustomTile::default());
+                }
+            }
+            Target::ShortcutName => self.open_keyboard(TextField::ShortcutName),
+            Target::ShortcutUrl => self.open_keyboard(TextField::ShortcutUrl),
+            Target::ShortcutMethod | Target::ShortcutIcon => self.cycle_shortcut(false),
+            Target::SaveShortcut => return self.save_shortcut(),
+            Target::WidgetPage(next) => {
+                if let Some(Overlay::WidgetCatalog { shortcuts, .. }) = self.overlay
+                    && let Some(target) = self.widget_choices(shortcuts).into_iter().nth(next)
+                    && let Some(Overlay::WidgetCatalog { offset, .. }) = &mut self.overlay
+                {
+                    *offset = next;
+                    self.focus = target;
                 }
             }
             Target::AddWidget(widget) => {
@@ -4507,6 +4913,15 @@ impl State {
                 }
             }
             Target::ConfigureWidget(widget) => {
+                if let HomeWidget::Shortcut(i) = widget {
+                    if let Some(tile) = self.preferences.shortcut(i).cloned() {
+                        self.edit_shortcut(self.preferences.widget_position(widget).cell(), tile);
+                    }
+                    return vec![];
+                }
+                if matches!(widget, HomeWidget::Lua(_)) {
+                    return vec![];
+                }
                 self.stock_search = Default::default();
                 if self.page != Page::Settings {
                     self.open(2);
@@ -4617,7 +5032,6 @@ impl State {
                     self.subpage = Some(Subpage::Shortcuts);
                     self.panel_started = None;
                     self.scroll = 0.;
-                    self.sync_custom_tiles();
                     self.focus = Target::TileEditor;
                     return vec![Effect::Save];
                 }
@@ -4981,6 +5395,7 @@ impl State {
                         | Subpage::AppDrawer
                         | Subpage::Weather
                         | Subpage::Shortcuts
+                        | Subpage::ShortcutEdit { .. }
                         | Subpage::WebAccess
                         | Subpage::GuestWifi
                         | Subpage::Attributions,
@@ -5077,6 +5492,7 @@ impl State {
                         );
                     }
                 }
+                self.refresh_mapper_apps();
                 self.focus = restore;
                 self.pointer = false;
                 if let Target::App(id) = &self.focus {
@@ -5156,6 +5572,25 @@ impl State {
                 self.focus = Target::InstallUpdate;
                 self.pressed = None;
                 self.reconcile_focus();
+                return vec![];
+            }
+            if let Overlay::WidgetCatalog {
+                shortcuts: true,
+                cell,
+                restore,
+                ..
+            } = overlay
+            {
+                let offset =
+                    self.widget_choices(false).len().saturating_sub(1) / WIDGET_PAGE * WIDGET_PAGE;
+                self.overlay = Some(Overlay::WidgetCatalog {
+                    shortcuts: false,
+                    cell,
+                    restore,
+                    offset,
+                });
+                self.focus = Target::ShortcutCatalog;
+                self.pressed = None;
                 return vec![];
             }
             if let Overlay::WidgetCatalog { restore, .. } = overlay {

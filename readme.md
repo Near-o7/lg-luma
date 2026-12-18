@@ -33,16 +33,17 @@ https://github.com/user-attachments/assets/b2abf2c3-0fca-4091-ab95-ce2d944cd687
 - Pin favorites, organize apps and switch between recent apps.
 - Configure, move, or remove Favorites in Settings → Widgets and choose one, two, or three rows.
 - Arrange weather, stock and crypto widgets on Home.
+- Customize your Home screen with the [Lua Widget SDK](WIDGETS.md).
 - [Find stocks, funds and indices](#find-a-stock) by name or symbol.
 - Upload photos and rotate them as backgrounds.
 - [Remap buttons](#remap-buttons) on your remote to launch apps or run actions.
 - Rename TV inputs and change their icons.
-- Scan a QR code to set up webhook shortcuts.
+- Trigger webhooks with [Invoke Endpoint widgets](#invoke-endpoint-widgets).
 - [Pair a phone or computer](#device-pairing-web-access) to control your TV and adjust Luma settings.
 - [Share guest Wi-Fi with a QR code](#control-center-and-guest-wi-fi).
 - Update Luma from Settings.
 
-Available in 19 languages, including Hebrew with a right-to-left layout.
+Available in 19 languages.
 
 ## Compatibility
 
@@ -186,7 +187,7 @@ https://github.com/Near-o7/lg-luma/releases/latest/download/repo.json
 On your computer, replace `TV_IP`:
 
 ```sh
-scp -O dist/com.ecklf.luma_3.19.0_arm.ipk root@TV_IP:/tmp/luma.ipk
+scp -O dist/com.ecklf.luma_3.22.0_arm.ipk root@TV_IP:/tmp/luma.ipk
 ssh root@TV_IP
 ```
 
@@ -333,6 +334,18 @@ last-input file read-only; tested on webOS 5.6.2 only. Disabling takeover also r
 input. Existing draft installations without a saved prior setting use the input recorded in
 EIM's `appId` as their migration fallback.
 
+### Invoke Endpoint widgets
+
+Open **Settings → Widgets → Add widget → Invoke Endpoint**. Set a name, URL,
+request method (POST or GET) and icon, then save. On Home, highlight the 1×1
+widget and press **OK** to send the request once. To edit it, select the widget
+in the Settings grid and choose **Configure**.
+
+You can also use **Widgets → Shortcuts** on a paired device or scan the QR code
+under **Settings → Widgets → Shortcuts → Configure**. Removing a widget from Home
+keeps its configuration under **Shortcuts**. Old app-style shortcuts are not
+imported. Recreate any you want to keep as Invoke Endpoint widgets.
+
 ### Remote button shortcut (experimental)
 
 Once you [set up the mapper](#remap-buttons), open **Settings → Remote → Open Luma with** on the TV
@@ -341,7 +354,7 @@ with one press. Home keeps its usual action unless you explicitly select it. Cho
 another button if one is already in use.
 
 Choose **Off** to restore the button’s usual action without stopping the mapper.
-Stop the built-in mapper in **Remote → Settings** before uninstalling Luma or
+Choose **Remote → Settings → Disable mapper** before uninstalling Luma or
 setting up a standalone mapper.
 
 #### Test other buttons from a root shell
@@ -388,8 +401,12 @@ still work. Press Ctrl+C to restore the button. The command makes no permanent c
 
 1. On the TV or a paired device, open **Settings → Remote**.
 2. Select **Set up mapper** to start the mapper now and at boot. Homebrew Channel needs root access.
-3. Select **Map Button**, then press and release the remote button you want to change.
-4. Choose an app to launch, copy another button’s action or assign an action to a long or double press.
+3. Select **Map button**, then press and release the remote button you want to change.
+   Press **OK** while Luma listens to choose a button by name.
+4. Choose **Single press**, **Long press** or **Double press**. Each shows its current action.
+5. Select **Open an app** and pick an app to save immediately. Select **Undo** beside the button
+   name to revert it before any other mapping changes. To edit launch parameters or test the
+   action first, choose **Advanced → Open an app with parameters**.
 
 <details>
 <summary>App rules, Home Assistant, backups and troubleshooting</summary>
@@ -403,8 +420,8 @@ For Home Assistant, choose **Devices & automation → Home Assistant** and enter
 webhook URL. A test runs the action immediately after confirmation. Only pair devices
 you trust to edit mappings and run actions on your network.
 
-Under **Remote → Settings**, select **Magic Remote pointer** to turn it on
-or off across the TV. **Backup and restore** saves and loads mappings on the TV.
+Under **Remote → Settings**, toggle **Magic Remote pointer** or **IR remote input** for the whole TV.
+**Backup and restore** saves and loads mappings on the TV.
 To keep a copy elsewhere, transfer `/var/lib/webosbrew/magic-mapper/mappings.json`
 over SSH. Keep the file private because it can contain webhook URLs and headers.
 Use Back to return to Settings.
@@ -413,16 +430,16 @@ Use Back to return to Settings.
 **Open Luma with**. It turns the Magic Remote pointer on and IR input off. The mapper
 stays enabled and your exported backup is kept.
 
-If Luma finds Magic Mapper or LG Input Hook, back up any mappings you want to keep,
-uninstall the listed app, then return to **Remote**. If a startup script remains,
-choose **Disable mapper**, review the filenames and confirm. Luma backs up the scripts
-without uninstalling apps. **Restore at startup** is available for eligible legacy backups.
+If Magic Mapper is installed, back up your mappings, uninstall it, then return to
+**Remote** and select **Check again**. If a previous mapper still starts at boot,
+choose **Disable at startup**, review the filenames and confirm. Luma backs up
+the scripts without uninstalling apps. **Restore at startup** is available for
+eligible legacy backups.
 
-If there’s no script to disable, choose **Check again**. If Luma asks for a restart,
-fully restart the TV to end the current session. Standby is not enough. Once the other
-mapper is gone, choose **Set up mapper**.
+If Luma asks for a restart, fully restart the TV to end the current session.
+Standby is not enough. Once the other mapper is gone, choose **Set up mapper**.
 
-Before removing Luma, open **Remote → Settings** and stop the built-in mapper.
+Before removing Luma, choose **Remote → Settings → Disable mapper**.
 If it failed to start, select **Disable mapper** directly under **Remote**. Both actions remove Luma’s
 startup script and normally clear the Open Luma shortcut. During a conflict Luma leaves
 the shortcut intact. Other mappings stay saved in either case.
@@ -436,9 +453,36 @@ the shortcut intact. Other mappings stay saved in either case.
 3. Tap **Remote** to control Luma or **Settings** to customize it.
 4. To control other apps, enable **Full Control** in **Device Pairing** and approve it on the TV.
 
+Browser pairing and the TV’s Full Control approval are separate. After an update, open
+the same TV address in the same browser. If the address changed or the browser lost
+its cookie, pair again and remove the old entry from the TV.
+
 On wide screens, **Remote** opens with a live preview on the right. On phones, tap the
 monitor button to open a movable preview. Use the same button to hide it. You can still
 control the TV without a preview.
+
+### Build a widget with a coding agent
+
+Install the [Luma widget skill](skills/luma-widget/SKILL.md) on your computer in the project where you want to create widgets.
+You can copy this command from **Widgets → Lua widgets** on a paired device:
+
+```sh
+npx skills add ecklf/lg-luma --skill luma-widget
+```
+
+Ask your agent, for example:
+
+> Use the luma-widget skill to build a 2×1 forecast widget for my Open-Meteo mirror.
+> Show today's low and high and the next two days. Include sample JSON so I can preview it offline.
+
+On a [paired phone or computer](#device-pairing-web-access), open **Widgets → Lua widgets → Import .lua**.
+Choose the generated file, paste the sample JSON and select **Preview**. For a live feed,
+enter the URL under **JSON · GET**, then **Save**. Offline widgets need no URL.
+
+Use **Export .lua** to share a script or [customize a built-in widget](WIDGETS.md#customize-a-built-in-widget).
+Favorites uses the native app launcher and cannot be exported as Lua. Choose one, two or three
+rows on the TV under **Settings → Widgets → Favorites → Configure**. Each row fills the width
+of the 6×5 grid.
 
 ### Control Center and guest Wi-Fi
 
@@ -467,7 +511,7 @@ checksum-pinned SDL-webOS library; both downloads are cached under `.build/`.
 Output:
 
 ```text
-dist/com.ecklf.luma_3.19.0_arm.ipk
+dist/com.ecklf.luma_3.22.0_arm.ipk
 dist/sha256sums
 dist/repo.json
 dist/app-icon-large.png

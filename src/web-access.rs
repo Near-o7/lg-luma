@@ -76,6 +76,9 @@ const COOKIE_AGE: u64 = 400 * 24 * 60 * 60;
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Device {
+    /// Only a request bearing the cookie proves the browser still has it.
+    #[serde(skip)]
+    pub verified: bool,
     pub id: String,
     pub name: String,
     /// Hex SHA-256 of the device key; the key itself never touches the TV's storage.
@@ -170,10 +173,18 @@ pub enum Event {
     Text(String, bool),
     /// A tap on the live picture, in the TV's 1920×1080 coordinates.
     Tap(f32, f32),
-    /// Opens an app or sends a shortcut tile, like selecting it on Home.
+    /// Opens an app or TV input.
     Launch(String),
     /// Moves, adds, removes or resets Home widgets.
     Widgets(WidgetChange),
+    LuaSnapshot(
+        luma_widget_runtime::Manifest,
+        mpsc::Sender<Option<crate::widgets::Snapshot>>,
+    ),
+    Lua(
+        crate::widgets::Edit,
+        mpsc::Sender<Result<serde_json::Value, &'static str>>,
+    ),
     /// The complete shortcut tile list after a change from the page.
     Tiles(Vec<crate::model::CustomTile>),
     /// A place from the page's search, or `None` to remove the weather location.
@@ -876,7 +887,8 @@ impl Context {
         let now = unix_now();
         let d = shared.devices.iter_mut().find(|d| d.id == id).unwrap();
         let address = Some(self.peer.ip());
-        if d.last_seen < now || d.last_ip != address {
+        if !d.verified || d.last_seen < now || d.last_ip != address {
+            d.verified = true;
             let persist = d.last_seen / 3600 != now / 3600 || d.last_ip != address;
             d.last_seen = now;
             d.last_ip = address;
@@ -935,22 +947,32 @@ fn json(stream: &mut TcpStream, status: &str, body: &serde_json::Value) -> Resul
     )
 }
 
+fn credentials(request: &Request) -> Option<(&str, &str)> {
+    request
+        .headers
+        .get("cookie")?
+        .split(';')
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, _)| *name == COOKIE)?
+        .1
+        .split_once('.')
+}
+
+fn device_cookie(id: &str, key: &str) -> String {
+    format!(
+        "Set-Cookie: {COOKIE}={id}.{key}; Path=/; Max-Age={COOKIE_AGE}; HttpOnly; SameSite=Strict\r\n"
+    )
+}
+
 /// The paired device a request's cookie belongs to, while web access is on: a request that
 /// was already being read when the owner turned web access off is refused.
 fn device<'a>(request: &Request, shared: &'a Shared) -> Option<&'a Device> {
     if !shared.enabled || shared.stop {
         return None;
     }
-    let devices = &shared.devices;
-    let value = request
-        .headers
-        .get("cookie")?
-        .split(';')
-        .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == COOKIE)?
-        .1;
-    let (id, key) = value.split_once('.')?;
-    let device = devices
+    let (id, key) = credentials(request)?;
+    let device = shared
+        .devices
         .iter()
         .find(|device| device.id == id && device.current(unix_now()))?;
     same(key_hash(key).as_bytes(), device.hash.as_bytes()).then_some(device)
@@ -1032,7 +1054,16 @@ fn serve(stream: &mut TcpStream, context: &Context) -> Result<(), String> {
                 let mut body = listing(&shared.settings, &shared.catalog);
                 body["device"] = serde_json::json!(device.name);
                 drop(shared);
-                return json(stream, "200 OK", &body);
+                // Refresh the browser's storage lifetime on authenticated page
+                // loads. The server still enforces inactivity and revocation.
+                let (_, key) = credentials(&request).expect("authenticated cookie");
+                return response_with(
+                    stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    &device_cookie(&device.id, key),
+                    body.to_string().as_bytes(),
+                );
             }
             if let Some(id) = api.strip_prefix("thumbnail/") {
                 // Only files from the catalog; the id is never used as a path.
@@ -1070,33 +1101,16 @@ fn serve(stream: &mut TcpStream, context: &Context) -> Result<(), String> {
             }
             return refuse(stream, context, "404 Not Found", "Not found");
         }
+        if let Some(path) = route.strip_prefix('/')
+            && let Some((kind, body)) = crate::bundle::Page::Remote.asset(path)
+        {
+            return response(stream, "200 OK", kind, &body);
+        }
         let (kind, body): (&str, &[u8]) = match route.as_str() {
-            "/" => (
-                "text/html; charset=utf-8",
-                include_bytes!("../assets/web-access/index.html"),
-            ),
-            "/web.css" => (
-                "text/css; charset=utf-8",
-                include_bytes!("../assets/web-access/web.css"),
-            ),
-            // The wallpaper upload's crop math, shared with the page's own cropper.
-            "/crop.js" => (
-                "text/javascript; charset=utf-8",
-                include_bytes!("../assets/wallpaper-upload/crop.js"),
-            ),
             "/inter.woff2" => (
                 "font/woff2",
                 include_bytes!("../assets/fonts/inter-latin.woff2"),
             ),
-            "/app.js" => (
-                "text/javascript; charset=utf-8",
-                include_bytes!("../assets/web-access/app.js"),
-            ),
-            "/pip.js" => (
-                "text/javascript; charset=utf-8",
-                include_bytes!("../assets/web-access/pip.js"),
-            ),
-            "/luma-mark.svg" => ("image/svg+xml", include_bytes!("../assets/app-icon.svg")),
             "/manifest.webmanifest" => (
                 "application/manifest+json",
                 include_bytes!("../assets/web-access/manifest.webmanifest"),
@@ -1197,7 +1211,9 @@ fn serve(stream: &mut TcpStream, context: &Context) -> Result<(), String> {
         return result;
     }
     // A 4 KiB text edit may expand sixfold through JSON escaping.
-    let limit = if route == "/api/action" {
+    let limit = if route == "/api/lua" {
+        128 * 1024
+    } else if route == "/api/action" {
         6 * 4096 + 128
     } else {
         MAX_BODY
@@ -1229,6 +1245,7 @@ fn serve(stream: &mut TcpStream, context: &Context) -> Result<(), String> {
         "/api/photo/delete" => delete_photo(stream, context, &request, &body),
         "/api/action" => system_action(stream, context, &request, &body),
         "/api/widgets" => change_widgets(stream, context, &request, &body),
+        "/api/lua" => edit_lua(stream, context, &request, &body),
         "/api/key" | "/api/tap" | "/api/launch" => remote(stream, context, &request, &route, &body),
         "/api/text" => send_text(stream, context, &request, &body),
         "/api/tv" => tv_state(stream, context, &request, &body),
@@ -1650,8 +1667,155 @@ fn remote(
     json(stream, "200 OK", &serde_json::json!({}))
 }
 
-/// A Home widget layout change; the launcher applies the TV's placement rules, and the reply
-/// shows the layout it kept.
+/// Authoring and preview run on a paired HTTP worker.
+fn edit_lua(
+    stream: &mut TcpStream,
+    context: &Context,
+    request: &Request,
+    body: &[u8],
+) -> Result<(), String> {
+    use crate::widgets::{Edit, Installed};
+    use luma_widget_runtime::Source;
+    #[derive(Deserialize)]
+    #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+    enum Command {
+        Examples,
+        Export {
+            widget: Option<HomeWidget>,
+            revision: Option<String>,
+        },
+        Preview {
+            source: Source,
+            sample: String,
+        },
+        Read {
+            revision: String,
+        },
+        Save {
+            source: Source,
+            previous: Option<String>,
+        },
+        Delete {
+            revision: String,
+        },
+    }
+    let invalid = |stream: &mut TcpStream, error: &str| {
+        error_response(stream, "422 Unprocessable Content", error)
+    };
+    let Ok(command) = serde_json::from_slice::<Command>(body) else {
+        return reload_required(stream, context);
+    };
+    let edit = match command {
+        Command::Export {
+            widget: None,
+            revision: Some(id),
+        } => Edit::Export(id),
+        Command::Export {
+            widget: Some(widget),
+            revision: None,
+        } if widget.uses_builtin_lua() => {
+            let entry = context
+                .shared
+                .lock()
+                .unwrap()
+                .catalog
+                .widgets
+                .iter()
+                .find(|entry| {
+                    entry.widget == widget
+                        && entry.lua.is_none()
+                        && (entry.present
+                            || entry.market.is_some()
+                            || entry.weather.is_some()
+                            || widget == HomeWidget::Greeting)
+                })
+                .cloned();
+            let Some(entry) = entry else {
+                return reload_required(stream, context);
+            };
+            let code = crate::widgets::export_source(&entry);
+            return json(stream, "200 OK", &serde_json::json!({"code":code}));
+        }
+        Command::Export { .. } => return reload_required(stream, context),
+        Command::Examples => {
+            return json(
+                stream,
+                "200 OK",
+                &serde_json::json!({
+                    "clock": include_str!("../skills/luma-widget/examples/clock.lua"),
+                    "forecast": include_str!("../skills/luma-widget/examples/forecast.lua"),
+                    "watchlist": include_str!("../skills/luma-widget/examples/watchlist.lua"),
+                    "sdk": include_str!("../examples/widgets/prompt.txt"),
+                }),
+            );
+        }
+        Command::Preview { source, sample } => {
+            // Preview runs entirely on this paired HTTP worker, never contacts a feed.
+            if sample.len() > 65536 {
+                return invalid(stream, "JSON > 64 KiB");
+            }
+            let Ok(data) = serde_json::from_str(if sample.is_empty() { "null" } else { &sample })
+            else {
+                return invalid(stream, "Invalid sample JSON");
+            };
+            let now = time::OffsetDateTime::now_local()
+                .unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+            let manifest = match source.inspect() {
+                Ok(m) => m,
+                Err(e) => return invalid(stream, &e),
+            };
+            let input = if manifest.provider.is_some() {
+                let (send, recv) = mpsc::channel();
+                context.send(Event::LuaSnapshot(manifest, send))?;
+                let Ok(Some(snapshot)) = recv.recv_timeout(Duration::from_secs(3)) else {
+                    return reload_required(stream, context);
+                };
+                snapshot
+            } else {
+                crate::widgets::Snapshot::defaults(&context.shared.lock().unwrap().settings)
+            };
+            return match input.render(&source, now, (!sample.is_empty()).then_some(&data)) {
+                Ok((manifest, rows)) => json(
+                    stream,
+                    "200 OK",
+                    &serde_json::json!({"manifest":manifest,"rows":rows}),
+                ),
+                Err(error) => invalid(stream, &error),
+            };
+        }
+        Command::Read { revision } => Edit::Read(revision),
+        Command::Delete { revision } => Edit::Delete(revision),
+        Command::Save { source, previous } => {
+            let manifest = match source.inspect() {
+                Ok(m) => m,
+                Err(error) => return invalid(stream, &error),
+            };
+            Edit::Save {
+                previous,
+                widget: Box::new(Installed {
+                    revision: crate::companion::random_token()?,
+                    manifest,
+                    source,
+                    enabled: true,
+                    position: Default::default(),
+                }),
+            }
+        }
+    };
+    let (send, recv) = mpsc::channel();
+    context.send(Event::Lua(edit, send))?;
+    let result = recv
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap_or(Err("Busy"));
+    if device(request, &context.shared.lock().unwrap()).is_none() {
+        return unpaired(stream, context);
+    }
+    match result {
+        Ok(body) => json(stream, "200 OK", &body),
+        Err(error) => refuse(stream, context, "409 Conflict", error),
+    }
+}
+
 fn change_widgets(
     stream: &mut TcpStream,
     context: &Context,
@@ -2263,6 +2427,7 @@ fn pair(stream: &mut TcpStream, context: &Context, body: &[u8]) -> Result<(), St
     let key = hex(&random_bytes::<32>()?);
     let name = crate::model::clean_input_name(&request.name);
     let device = Device {
+        verified: false,
         id: id.clone(),
         name: if name.is_empty() {
             "Browser".into()
@@ -2294,9 +2459,7 @@ fn pair(stream: &mut TcpStream, context: &Context, body: &[u8]) -> Result<(), St
         stream,
         "200 OK",
         "application/json; charset=utf-8",
-        &format!(
-            "Set-Cookie: {COOKIE}={id}.{key}; Path=/; Max-Age={COOKIE_AGE}; HttpOnly; SameSite=Strict\r\n"
-        ),
+        &device_cookie(&id, &key),
         serde_json::json!({ "device": device.name })
             .to_string()
             .as_bytes(),

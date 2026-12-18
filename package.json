@@ -1,13 +1,13 @@
 {
   "name": "lg-luma",
-  "version": "3.19.0",
+  "version": "3.22.0",
   "private": true,
   "description": "A modern, remote-first webOS launcher.",
   "license": "MIT",
   "type": "module",
   "packageManager": "pnpm@10.34.5",
   "engines": {
-    "node": ">=22",
+    "node": "^22.15.0 || >=23.8.0",
     "pnpm": ">=10 <11"
   },
   "scripts": {

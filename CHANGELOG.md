@@ -1,5 +1,44 @@
 # lg-luma
 
+## 3.22.0
+
+### Minor Changes
+
+- 85a35d5: Create, preview and install Lua Home widgets from a paired device. Export built-in or custom widgets as Lua files and import scripts to customize layouts, reuse live readings or connect an optional JSON feed.
+- 85a35d5: Replace app-style webhook shortcuts with configurable Invoke Endpoint widgets. Old shortcuts are not imported. Recreate them under Settings → Widgets → Add widget → Invoke Endpoint.
+
+  Center the add symbol in empty widget cells and fix the Export .lua dropdown arrow on paired devices.
+
+### Patch Changes
+
+- 85a35d5: Reduce the IPK size with lossless font compression and indexed vector artwork. Keep editable weather sources available in the repository.
+
+## 3.21.1
+
+### Patch Changes
+
+- cdd2ea0: Reduce the size of the webOS executables with Thumb-2 code generation, size-focused compilation and compressed translations and companion pages.
+
+## 3.21.0
+
+### Minor Changes
+
+- 961afa6: Choose Previous, Next, Play/Pause, Mute and Inputs by name when mapping buttons on the TV or a paired device. Existing mappings show the new names automatically.
+
+## 3.20.0
+
+### Minor Changes
+
+- 2e6ef96: Search visible apps by name when mapping a button or adding an app rule. Both the TV and paired devices show app icons and rule counts, keep your place when you go back and hide unavailable actions.
+- fb4d83d: Choose a remote button by pressing it or picking its name. New and saved buttons now share one editor for single, long and double presses. Selecting an app saves the mapping immediately and offers Undo on the TV and paired devices.
+
+  Luma now checks the mapper when you open Settings so the Remote menu can appear right away.
+
+### Patch Changes
+
+- aaff012: Recognize a full TV restart after disabling a mapper, even when webOS restores the same boot ID. Recover older native Magic Mapper pauses without losing saved mappings.
+- d9f7180: Renew browser pairing cookies and show when a saved device may need to pair again after an update.
+
 ## 3.19.0
 
 ### Minor Changes
