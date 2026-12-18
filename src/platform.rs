@@ -1,10 +1,11 @@
-//! Blocking platform work runs on one worker, never in the SDL/UI thread.
+//! Platform workers keep blocking calls off the SDL thread.
 //! TV calls originate from this native executable's LS2 connection, not a CLI
 //! process trying to impersonate its application identity.
 use crate::{
-    app_artwork,
+    app_artwork, button_mapper,
     model::{App, Input, Inventory, demo_inventory, valid_app_id},
 };
+use magic_mapper_runtime::editor::{Reply as MapperReply, Request as MapperRequest};
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::mpsc, thread};
 
@@ -236,6 +237,13 @@ pub fn redirect_to_home() -> Result<bool, String> {
     Ok(false)
 }
 
+// These operations share the TV helper's nonblocking shortcut lock. Keep
+// them on one FIFO so an automatic check cannot race the next edit.
+pub enum ButtonJob {
+    Editor(button_mapper::Job),
+    Shortcut(String),
+}
+
 pub enum Request {
     Refresh,
     RefreshInputs,
@@ -250,6 +258,7 @@ pub enum Request {
 }
 pub enum Response {
     Inventory(Result<(Inventory, Option<String>), String>),
+    Clock(Option<bool>),
     Inputs(Result<Vec<Input>, String>),
     Launched {
         id: String,
@@ -259,6 +268,8 @@ pub enum Response {
         id: String,
         result: Result<(), String>,
     },
+    ButtonMapper(button_mapper::Job, MapperReply),
+    Shortcut(Result<String, String>),
     TvInput {
         request: Option<bool>,
         result: Result<bool, String>,
@@ -272,6 +283,8 @@ pub enum Response {
 
 pub struct Platform {
     sender: mpsc::Sender<Request>,
+    clock: mpsc::SyncSender<()>,
+    buttons: mpsc::SyncSender<ButtonJob>,
     pub receiver: mpsc::Receiver<Response>,
     pub webos: bool,
     input_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -281,6 +294,63 @@ impl Platform {
     pub fn new(webos: bool) -> Self {
         let (sender, requests) = mpsc::channel();
         let (responses, receiver) = mpsc::channel();
+        // A slow locale service must not stall SDL, inventory or app launches. Coalesce
+        // foreground events into at most one follow-up read while a request is running.
+        let (clock, refreshes) = mpsc::sync_channel(1);
+        if webos {
+            let replies = responses.clone();
+            thread::spawn(move || {
+                while refreshes.recv().is_ok() {
+                    let format = tv_clock_from_file(std::path::Path::new(TV_LOCALE_INFO_PATH))
+                        .or_else(tv_clock);
+                    if replies.send(Response::Clock(format)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        // Discovery and test actions can wait for a remote press or a network
+        // reply. Keep the app launcher responsive while the mapper waits.
+        let (buttons, jobs) = mpsc::sync_channel::<ButtonJob>(4);
+        let button_replies = responses.clone();
+        thread::spawn(move || {
+            let mut desktop_shortcut = String::from("off");
+            let mut preview = button_mapper::Preview::desktop();
+            while let Ok(job) = jobs.recv() {
+                let response = match job {
+                    ButtonJob::Editor(job) => {
+                        let result = if webos {
+                            button_mapper_call(&job)
+                        } else if let Some(digest) = &job.startup {
+                            preview.change_startup(digest)
+                        } else if let Some(reset) = &job.reset {
+                            let reply = preview.reset(reset);
+                            if reply.as_ref().is_ok_and(|r| r["stale"] != true) {
+                                desktop_shortcut = "off".into();
+                            }
+                            reply
+                        } else {
+                            if matches!(job.request, MapperRequest::Stop) {
+                                desktop_shortcut = "off".into();
+                            }
+                            preview.handle(&job.request)
+                        };
+                        Response::ButtonMapper(job, result)
+                    }
+                    ButtonJob::Shortcut(button) => Response::Shortcut(if webos {
+                        remote_shortcut(&button)
+                    } else {
+                        if button != "status" {
+                            desktop_shortcut = button;
+                        }
+                        Ok(desktop_shortcut.clone())
+                    }),
+                };
+                if button_replies.send(response).is_err() {
+                    break;
+                }
+            }
+        });
         let input_changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         #[cfg(all(feature = "webos", target_os = "linux", target_arch = "arm"))]
         if webos {
@@ -462,6 +532,8 @@ impl Platform {
         });
         Self {
             sender,
+            clock,
+            buttons,
             receiver,
             webos,
             input_changed,
@@ -470,6 +542,16 @@ impl Platform {
 
     pub fn send(&self, request: Request) {
         let _ = self.sender.send(request);
+    }
+
+    pub fn refresh_clock(&self) {
+        let _ = self.clock.try_send(());
+    }
+
+    pub fn send_buttons(&self, job: ButtonJob) -> Result<(), ButtonJob> {
+        self.buttons.try_send(job).map_err(|error| match error {
+            mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job) => job,
+        })
     }
 
     pub fn take_input_changed(&self) -> bool {
@@ -579,6 +661,99 @@ fn tv_input(request: Option<bool>) -> Result<bool, String> {
         }
         .to_owned()],
     )?;
+    helper_setting(command, "registered")?
+        .as_bool()
+        .ok_or_else(|| "Invalid TV input status".into())
+}
+
+fn button_mapper_argument(request: &MapperRequest) -> Result<String, String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    if matches!(request, MapperRequest::Uninstall) {
+        return Err("Uninstall is unavailable in Luma.".into());
+    }
+    let bytes = serde_json::to_vec(request).map_err(|_| "Invalid button mapper request.")?;
+    // The helper caps its single base64 argument at 96 KiB.
+    if bytes.len() > 72 * 1024 {
+        return Err("The mapping is too large.".into());
+    }
+    Ok(STANDARD.encode(bytes))
+}
+
+fn button_mapper_call(job: &button_mapper::Job) -> MapperReply {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let request = &job.request;
+    let argument = if let Some(digest) = &job.startup {
+        STANDARD.encode(json!({"startup":digest}).to_string())
+    } else if let Some(reset) = &job.reset {
+        STANDARD.encode(json!({"reset":reset}).to_string())
+    } else {
+        button_mapper_argument(request)?
+    };
+    let command =
+        helper_command("button-mapper", &[argument]).map_err(|_| "Cannot find the Luma helper.")?;
+    let payload = json!({"command":command});
+    let uri = "luna://org.webosbrew.hbchannel.service/exec";
+    // A timeout may follow a committed change. Never replay a mutation.
+    #[cfg(all(feature = "webos", target_os = "linux", target_arch = "arm"))]
+    let response = crate::luna::call_with_timeout(
+        uri,
+        &payload,
+        std::time::Duration::from_secs(if matches!(request, MapperRequest::Test(_)) {
+            45
+        } else {
+            30
+        }),
+    );
+    #[cfg(not(all(feature = "webos", target_os = "linux", target_arch = "arm")))]
+    let response = raw_call(uri, &payload);
+    button_mapper_response(response)
+}
+
+fn button_mapper_response(response: MapperReply) -> MapperReply {
+    // Exec errors may echo a private URL or a complete configuration. Only
+    // display known helper messages, even when the TV refuses the call.
+    let envelope = response.and_then(checked_response).map_err(|error| {
+        if error == "The TV service timed out" {
+            "The TV service timed out"
+        } else {
+            "Check that Homebrew Channel has root access."
+        }
+    })?;
+    let result = command_reply(&envelope).map_err(|error| match error.as_str() {
+        button_mapper::MAPPER_BLOCKED
+        | button_mapper::SETUP_REQUIRED
+        | "The action failed."
+        | "The button is already mapped."
+        | "Start the mapper before discovering a button."
+        | "Another shortcut change is in progress"
+        | "cancelled"
+        | "timeout" => error,
+        _ => "Magic Mapper could not complete the request.".to_owned(),
+    })?;
+    if result["ok"] != true {
+        return Err("Invalid button mapper response.".into());
+    }
+    Ok(result)
+}
+
+fn remote_shortcut(button: &str) -> Result<String, String> {
+    let valid = |value: &str| {
+        crate::web_settings::SHORTCUT_OPTIONS
+            .iter()
+            .any(|&(key, _)| key == value)
+    };
+    if button != "status" && !valid(button) {
+        return Err("Invalid remote shortcut".into());
+    }
+    let command = helper_command("shortcut-setting", &[button.to_owned()])?;
+    helper_setting(command, "button")?
+        .as_str()
+        .filter(|v| matches!(*v, "conflict" | "blocked" | "inactive") || valid(v))
+        .map(str::to_owned)
+        .ok_or_else(|| "Invalid shortcut status".into())
+}
+
+fn helper_setting(command: String, field: &str) -> Result<Value, String> {
     let payload = json!({"command": command});
     // Up to three EIM calls of at most 4 s each: longer than the default Luna timeout.
     #[cfg(all(feature = "webos", target_os = "linux", target_arch = "arm"))]
@@ -589,9 +764,7 @@ fn tv_input(request: Option<bool>) -> Result<bool, String> {
     );
     #[cfg(not(all(feature = "webos", target_os = "linux", target_arch = "arm")))]
     let envelope = raw_call("luna://org.webosbrew.hbchannel.service/exec", &payload);
-    inventory_payload(&envelope.and_then(checked_response)?, "registered")?
-        .as_bool()
-        .ok_or_else(|| "Invalid TV input status".into())
+    inventory_payload(&envelope.and_then(checked_response)?, field)
 }
 
 /// Protect launcher identities and vendor system namespaces, never titles.
@@ -700,19 +873,23 @@ fn inventory_read_with_payload(uri: &str, field: &str, payload: Value) -> Result
     // Fixed inventory commands use Homebrew's elevated service.
     // Use the same one-reply invocation as the web launcher, without guessing
     // CLI behavior from a firmware-version string.
-    let payload = payload.to_string().replace('\'', "'\\''");
-    let command = format!(
-        "if [ \"$(id -u)\" = 0 ]; then /usr/bin/luna-send -n 1 -w 4000 {uri} '{payload}'; else printf '%s\\n' '{{\"returnValue\":false,\"errorText\":\"Homebrew Channel needs root access\"}}'; fi"
-    );
-    let envelope = call(
-        "luna://org.webosbrew.hbchannel.service/exec",
-        json!({"command": command}),
-    )?;
+    let envelope = hbchannel_exec_luna(uri, &payload)?;
     inventory_payload(&envelope, field).map_err(|error| {
         let error = format!("{uri}: {error}");
         eprintln!("Luma TV inventory: {error}");
         error
     })
+}
+
+fn hbchannel_exec_luna(uri: &str, payload: &Value) -> Result<Value, String> {
+    let payload = payload.to_string().replace('\'', "'\\''");
+    let command = format!(
+        "if [ \"$(id -u)\" = 0 ]; then /usr/bin/luna-send -n 1 -w 4000 {uri} '{payload}'; else printf '%s\\n' '{{\"returnValue\":false,\"errorText\":\"Homebrew Channel needs root access\"}}'; fi"
+    );
+    call(
+        "luna://org.webosbrew.hbchannel.service/exec",
+        json!({"command": command}),
+    )
 }
 
 pub fn read_app_icons(source: &app_artwork::Source) -> Result<Vec<Vec<u8>>, String> {
@@ -752,6 +929,71 @@ pub fn read_app_icons(source: &app_artwork::Source) -> Result<Vec<Vec<u8>>, Stri
                 .collect()
         })
         .collect()
+}
+
+/// Called only on a paired preview worker, never on SDL. Keep display pixels out of logs.
+pub fn capture_display() -> Result<Vec<u8>, String> {
+    if !cfg!(all(
+        feature = "webos",
+        target_os = "linux",
+        target_arch = "arm"
+    )) {
+        return Err("Display capture requires an ARM webOS build".into());
+    }
+    let reply = if luma_tv_helper::system::System::uid(&luma_tv_helper::system::Tv) == 0 {
+        luma_tv_helper::capture::display(&luma_tv_helper::system::Tv)?
+    } else {
+        let command = helper_command("capture-display", &[])?;
+        // Do not use call(): its generic error logger could print captured pixel data.
+        let envelope = raw_call(
+            "luna://org.webosbrew.hbchannel.service/exec",
+            &json!({"command": command}),
+        )?;
+        command_reply(&envelope).map_err(|_| {
+            format!(
+                "Display capture helper failed: {}",
+                output_excerpt(
+                    envelope["stderrString"]
+                        .as_str()
+                        .unwrap_or("No helper diagnostic")
+                )
+            )
+        })?
+    };
+    display_jpeg(&reply)
+}
+
+fn display_jpeg(reply: &Value) -> Result<Vec<u8>, String> {
+    let hex = reply["jpeg"]
+        .as_str()
+        .ok_or("Missing display capture JPEG")?;
+    if hex.len() % 2 != 0 || hex.len() / 2 > luma_tv_helper::capture::MAX_JPEG {
+        return Err("Display capture exceeds its size limit".into());
+    }
+    let bytes: Vec<u8> = hex
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let digit = |b: u8| {
+                (b as char)
+                    .to_digit(16)
+                    .ok_or("Invalid display capture encoding")
+            };
+            Ok((digit(pair[0])? * 16 + digit(pair[1])?) as u8)
+        })
+        .collect::<Result<_, String>>()?;
+    use image::ImageDecoder;
+    let decoder = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(&bytes))
+        .map_err(|_| "Invalid display capture JPEG")?;
+    if decoder.dimensions()
+        != (
+            luma_tv_helper::capture::WIDTH,
+            luma_tv_helper::capture::HEIGHT,
+        )
+    {
+        return Err("Unexpected display capture dimensions".into());
+    }
+    Ok(bytes)
 }
 
 fn output_excerpt(output: &str) -> String {
@@ -824,20 +1066,64 @@ fn command_reply(envelope: &Value) -> Result<Value, String> {
     checked_response(response)
 }
 
+const TV_LOCALE_INFO_PATH: &str = "/var/luna/preferences/localeInfo";
+const MAX_LOCALE_INFO_BYTES: usize = 64 * 1024;
+
+fn tv_clock_from_locale_file_bytes(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() > MAX_LOCALE_INFO_BYTES {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let locale_info = value.get("localeInfo").filter(|info| info.is_object())?;
+    crate::model::tv_hour_24(locale_info)
+}
+
+/// Synchronously read the TV's world-readable `localeInfo` file with a 64 KiB cap.
+fn tv_clock_from_file(path: &std::path::Path) -> Option<bool> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_LOCALE_INFO_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    tv_clock_from_locale_file_bytes(&bytes)
+}
+
+fn read_tv_clock(
+    direct: impl FnOnce() -> Result<Value, String>,
+    elevated: impl FnOnce() -> Result<Value, String>,
+) -> Option<bool> {
+    let locale_info = |reply: Result<Value, String>| {
+        reply
+            .ok()?
+            .get("settings")?
+            .get("localeInfo")
+            .filter(|info| info.is_object())
+            .cloned()
+    };
+    let info = locale_info(direct()).or_else(|| locale_info(elevated()))?;
+    crate::model::tv_hour_24(&info)
+}
+
+/// The TV's clock format. webOS 4 lets public apps read `localeInfo`; where a firmware
+/// does not (or omits `settings.localeInfo`), Homebrew's elevated service asks instead.
+fn tv_clock() -> Option<bool> {
+    let uri = "luna://com.webos.settingsservice/getSystemSettings";
+    let payload = json!({"keys": ["localeInfo"]});
+    let clock = read_tv_clock(
+        || call(uri, payload.clone()),
+        || command_reply(&hbchannel_exec_luna(uri, &payload)?),
+    );
+    eprintln!("Luma TV clock: {clock:?}");
+    clock
+}
+
 fn recent_call(command: &crate::recents::Command) -> Result<Value, String> {
     let (uri, payload) = command.request()?;
     // The native process uses its own authenticated Homebrew connection, as
     // inventory does. Fixed operations only; no app-ID impersonation or retries
     // of mutations after an ambiguous timeout. LG owns close/keep-alive policy.
-    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-    let command = format!(
-        "if [ \"$(id -u)\" = 0 ]; then /usr/bin/luna-send -n 1 -w 4000 {uri} {}; else printf '%s\\n' '{{\"returnValue\":false,\"errorText\":\"Homebrew Channel needs root access\"}}'; fi",
-        quote(&payload.to_string())
-    );
-    let envelope = call(
-        "luna://org.webosbrew.hbchannel.service/exec",
-        json!({"command": command}),
-    )?;
+    let envelope = hbchannel_exec_luna(uri, &payload)?;
     command_reply(&envelope)
 }
 
@@ -939,14 +1225,19 @@ pub fn normalize_inputs(raw: &Value) -> Result<Vec<Input>, String> {
         let Some(id) = entry.get("appId").and_then(Value::as_str) else {
             continue;
         };
+        let (prefix, kind) = if id.starts_with("com.webos.app.hdmi") {
+            ("com.webos.app.hdmi", "HDMI")
+        } else {
+            ("com.webos.app.externalinput.av", "AV")
+        };
         let Some(number) = id
-            .strip_prefix("com.webos.app.hdmi")
+            .strip_prefix(prefix)
             .and_then(|s| s.parse::<u8>().ok())
             .filter(|n| *n > 0 && *n < 100)
         else {
             continue;
         };
-        if id != format!("com.webos.app.hdmi{number}")
+        if id != format!("{prefix}{number}")
             || entries
                 .iter()
                 .filter(|e| e.get("appId").and_then(Value::as_str) == Some(id))
@@ -957,7 +1248,7 @@ pub fn normalize_inputs(raw: &Value) -> Result<Vec<Input>, String> {
         }
         if entry
             .get("id")
-            .is_some_and(|v| v != &format!("HDMI_{number}"))
+            .is_some_and(|v| v != &format!("{kind}_{number}"))
         {
             continue;
         }
@@ -967,17 +1258,20 @@ pub fn normalize_inputs(raw: &Value) -> Result<Vec<Input>, String> {
         {
             continue;
         }
-        let port = format!("HDMI {number}");
+        let port = format!("{kind} {number}");
+        let hdmi = kind == "HDMI";
         inputs.push(Input {
             id: id.into(),
             title: title(entry.get("label").and_then(Value::as_str), &port),
             port,
-            signal: entry.get("hdmiSignalExist").and_then(Value::as_bool),
+            signal: hdmi
+                .then(|| entry.get("hdmiSignalExist").and_then(Value::as_bool))
+                .flatten(),
             // Some firmware reports `connected: true` for every existing port;
             // `hdmiPlugIn` is the actual cable state where it is provided.
-            connected: entry
-                .get("hdmiPlugIn")
-                .and_then(Value::as_bool)
+            connected: hdmi
+                .then(|| entry.get("hdmiPlugIn").and_then(Value::as_bool))
+                .flatten()
                 .or_else(|| entry.get("connected").and_then(Value::as_bool)),
         });
     }
@@ -985,8 +1279,165 @@ pub fn normalize_inputs(raw: &Value) -> Result<Vec<Input>, String> {
 }
 
 #[cfg(test)]
+mod button_mapper_tests {
+    use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    fn job(request: MapperRequest, paired: bool) -> button_mapper::Job {
+        let mut session = button_mapper::Session::default();
+        session.open();
+        let mut job = session.take(paired).unwrap();
+        job.request = request;
+        job
+    }
+
+    #[test]
+    fn mapper_worker_retains_preview_edits_across_tv_and_paired_requests() {
+        let platform = Platform::new(false);
+        let run = |request, paired| {
+            assert!(
+                platform
+                    .send_buttons(ButtonJob::Editor(job(request, paired)))
+                    .is_ok()
+            );
+            let response = platform
+                .receiver
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            let Response::ButtonMapper(job, result) = response else {
+                panic!("Unexpected platform reply")
+            };
+            assert_eq!(job.paired, paired);
+            result.unwrap()
+        };
+        run(MapperRequest::Install, false);
+        run(
+            MapperRequest::Configure(json!({"key":"green","previous":null,"binding":"disabled"})),
+            true,
+        );
+        let status = run(MapperRequest::Status, false);
+        assert_eq!(status["status"]["config"]["green"], "disabled");
+    }
+
+    #[test]
+    fn mapper_status_editor_and_shortcut_share_one_queue() {
+        let mut platform = Platform::new(false);
+        let (sender, receiver) = mpsc::sync_channel(3);
+        platform.buttons = sender;
+        assert!(
+            platform
+                .send_buttons(ButtonJob::Editor(job(MapperRequest::Status, false)))
+                .is_ok()
+        );
+        assert!(
+            platform
+                .send_buttons(ButtonJob::Editor(job(MapperRequest::Install, false)))
+                .is_ok()
+        );
+        assert!(
+            platform
+                .send_buttons(ButtonJob::Shortcut("status".into()))
+                .is_ok()
+        );
+        assert!(matches!(receiver.try_recv(), Ok(ButtonJob::Editor(_))));
+        assert!(matches!(receiver.try_recv(), Ok(ButtonJob::Editor(_))));
+        assert!(matches!(receiver.try_recv(), Ok(ButtonJob::Shortcut(_))));
+    }
+
+    #[test]
+    fn mapper_worker_returns_unsent_jobs_instead_of_waiting() {
+        let mut platform = Platform::new(false);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        platform.buttons = sender;
+        assert!(
+            platform
+                .send_buttons(ButtonJob::Editor(job(MapperRequest::Status, false)))
+                .is_ok()
+        );
+        let rejected = platform
+            .send_buttons(ButtonJob::Editor(job(MapperRequest::Stop, true)))
+            .unwrap_err();
+        let ButtonJob::Editor(rejected) = rejected else {
+            panic!("wrong job")
+        };
+        assert!(rejected.paired);
+        assert!(matches!(rejected.request, MapperRequest::Stop));
+        drop(receiver);
+        assert!(
+            platform
+                .send_buttons(ButtonJob::Editor(job(MapperRequest::Status, true)))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn mapper_wire_format_is_bounded_and_errors_never_echo_private_data() {
+        let request = MapperRequest::Test(json!({"url":"a'b $(echo bad)"}));
+        let arg = button_mapper_argument(&request).unwrap();
+        assert!(
+            arg.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"+/=".contains(&c))
+        );
+        assert_eq!(
+            STANDARD.decode(arg).unwrap(),
+            serde_json::to_vec(&request).unwrap()
+        );
+        assert!(button_mapper_argument(&MapperRequest::Uninstall).is_err());
+        assert!(
+            button_mapper_argument(&MapperRequest::Test(json!("x".repeat(72 * 1024)))).is_err()
+        );
+        let envelope = |reply: Value| {
+            Ok(json!({"returnValue":true,"stdoutString":reply.to_string(),"exitCode":0}))
+        };
+        let success = json!({"returnValue":true,"ok":true,"status":{"active":false}});
+        assert_eq!(
+            button_mapper_response(envelope(success.clone())).unwrap(),
+            success
+        );
+        for bad in [
+            Err("private".to_owned()),
+            Ok(json!({"returnValue":false,"errorText":"private"})),
+            Ok(json!({"returnValue":true,"stdoutString":"private","stderrString":"private"})),
+            envelope(json!({"returnValue":false,"errorText":"private"})),
+            envelope(json!({"returnValue":true,"ok":false,"error":"private"})),
+        ] {
+            assert!(!button_mapper_response(bad).unwrap_err().contains("private"));
+        }
+        for reason in ["cancelled", "timeout"] {
+            let failure = envelope(json!({"returnValue":false,"errorText":reason}));
+            assert_eq!(button_mapper_response(failure).unwrap_err(), reason);
+        }
+    }
+}
+
+#[cfg(test)]
 mod update_argument_tests {
     use super::*;
+
+    #[test]
+    fn display_jpegs_are_bounded_and_require_the_fixed_capture_dimensions() {
+        let jpeg = |width, height| {
+            let image = image::RgbImage::new(width, height);
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+                .encode_image(&image)
+                .unwrap();
+            let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            (bytes, json!({"jpeg": hex}))
+        };
+        let (bytes, reply) = jpeg(1024, 576);
+        assert_eq!(display_jpeg(&reply).unwrap(), bytes);
+        assert!(display_jpeg(&jpeg(1920, 1080).1).is_err());
+        for reply in [
+            json!({}),
+            json!({"jpeg": "f"}),
+            json!({"jpeg": "xx"}),
+            json!({"jpeg": "ffd8ffd9"}),
+            json!({"jpeg": "00".repeat(luma_tv_helper::capture::MAX_JPEG + 1)}),
+        ] {
+            assert!(display_jpeg(&reply).is_err());
+        }
+    }
 
     #[test]
     fn installer_variables_are_escaped_and_printf_formats_are_preserved() {
@@ -1055,5 +1506,121 @@ mod home_identity_tests {
     fn both_home_variants_are_hidden_from_application_inventory() {
         let raw = json!([{"id":HOME_ID,"title":"Home","visible":true}, {"id":FULL_HOME_ID,"title":"Home","visible":true}]);
         assert!(normalize_apps(&raw).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tv_clock_tests {
+    use super::*;
+
+    #[test]
+    fn falls_back_to_elevated_when_direct_fails_or_omits_locale_info() {
+        let british = || {
+            Ok(json!({
+                "settings": {
+                    "localeInfo": {
+                        "locales": {"UI": "de-DE", "FMT": "en-GB"},
+                        "clock": "locale"
+                    }
+                },
+                "returnValue": true
+            }))
+        };
+
+        // Direct reply with localeInfo does not call the elevated fallback.
+        let mut elevated_called = false;
+        assert_eq!(
+            read_tv_clock(british, || {
+                elevated_called = true;
+                Err("unexpected".into())
+            }),
+            Some(true)
+        );
+        assert!(!elevated_called);
+
+        // Direct error falls back to elevated.
+        let mut elevated_called = false;
+        assert_eq!(
+            read_tv_clock(
+                || Err("denied".into()),
+                || {
+                    elevated_called = true;
+                    british()
+                }
+            ),
+            Some(true)
+        );
+        assert!(elevated_called);
+
+        // Direct reply succeeding without settings.localeInfo also falls back to elevated.
+        for missing in [
+            json!({"settings": {}, "returnValue": true}),
+            json!({"settings": {"localeInfo": null}, "returnValue": true}),
+            json!({"returnValue": true}),
+        ] {
+            let mut elevated_called = false;
+            assert_eq!(
+                read_tv_clock(
+                    || Ok(missing),
+                    || {
+                        elevated_called = true;
+                        british()
+                    }
+                ),
+                Some(true)
+            );
+            assert!(elevated_called);
+        }
+
+        // Direct reply with an explicit localeInfo object that names no region does not call elevated.
+        let mut elevated_called = false;
+        assert_eq!(
+            read_tv_clock(
+                || Ok(
+                    json!({"settings": {"localeInfo": {"locales": {"FMT": "en"}}}, "returnValue": true})
+                ),
+                || {
+                    elevated_called = true;
+                    british()
+                }
+            ),
+            None
+        );
+        assert!(!elevated_called);
+
+        // Both failing yields None.
+        assert_eq!(
+            read_tv_clock(|| Err("denied".into()), || Err("hbchannel down".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn reads_tv_clock_from_locale_file_and_enforces_size_limit() {
+        let webos5 = br#"{"localeInfo":{"locales":{"UI":"de-DE","TV":"en-GB","FMT":"en-GB"},"clock":"locale","keyboards":["en","de"],"timezone":""},"country":"DEU"}"#;
+        assert_eq!(tv_clock_from_locale_file_bytes(webos5), Some(true));
+        let us = br#"{"localeInfo":{"locales":{"UI":"en-US","FMT":"en-US"},"clock":"locale"}}"#;
+        assert_eq!(tv_clock_from_locale_file_bytes(us), Some(false));
+        assert_eq!(tv_clock_from_locale_file_bytes(b"not json"), None);
+        assert_eq!(tv_clock_from_locale_file_bytes(b"{}"), None);
+        assert_eq!(
+            tv_clock_from_locale_file_bytes(br#"{"localeInfo":null}"#),
+            None
+        );
+
+        let dir = std::env::temp_dir().join(format!("luma-locale-info-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid = dir.join("localeInfo");
+        std::fs::write(&valid, webos5).unwrap();
+        assert_eq!(tv_clock_from_file(&valid), Some(true));
+        assert_eq!(tv_clock_from_file(&dir.join("missing")), None);
+
+        // Files exceeding 64 KiB are rejected without unbounded allocation.
+        let oversized = dir.join("oversized");
+        let mut big = webos5.to_vec();
+        big.resize(MAX_LOCALE_INFO_BYTES + 64, b' ');
+        std::fs::write(&oversized, &big).unwrap();
+        assert_eq!(tv_clock_from_file(&oversized), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

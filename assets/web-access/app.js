@@ -1,4 +1,5 @@
 import { cropRect, panPosition } from './crop.js';
+import { iosPreview, pictureInPicture } from './pip.js';
 
 const element = (id) => document.getElementById(id);
 const status = element('status');
@@ -8,6 +9,7 @@ let tab = 'general';
 let homeGuideDismissed = false;
 let queue = Promise.resolve();
 let statusTimer;
+let connectionLost = false;
 
 try {
   tab = localStorage.getItem('luma-tab') || tab;
@@ -18,15 +20,26 @@ try {
 
 function message(text, error = false, sticky = false) {
   clearTimeout(statusTimer);
+  if (error && connectionLost) text = '';
   status.textContent = text;
   status.classList.toggle('error', error);
   if (text && !error && !sticky) statusTimer = setTimeout(() => (status.textContent = ''), 2200);
 }
 
+function connectionStatus(lost) {
+  connectionLost = lost;
+  const button = element('reconnect');
+  button.hidden = !lost;
+  button.textContent = `${strings.notConnected ?? 'Not connected'} · ${strings.reconnect ?? 'Reconnect'}`;
+  if (lost) message('');
+}
+
 class PairingNeeded extends Error {}
 
-async function call(route, body) {
+async function call(route, body, signal) {
   const controller = new AbortController();
+  const cancel = () => controller.abort();
+  signal?.addEventListener('abort', cancel, { once: true });
   const timeout = setTimeout(() => controller.abort(), 15000);
   try {
     const response = await fetch(route, {
@@ -40,16 +53,22 @@ async function call(route, body) {
       signal: controller.signal,
     });
     const result = await response.json().catch(() => ({}));
+    if (signal?.aborted) return;
+    connectionStatus(false);
     // Only the server's flag; the strings themselves have a "pair" label.
     if (result.pair === true) throw new PairingNeeded(result.error);
     if (!response.ok) throw new Error(result.error || strings.offline);
     return result;
   } catch (error) {
+    if (signal?.aborted) return;
     if (error instanceof PairingNeeded) throw error;
-    if (error.name === 'AbortError') throw new Error(strings.timeout);
-    if (error instanceof TypeError) throw new Error(strings.offline);
+    if (error.name === 'AbortError' || error instanceof TypeError) {
+      connectionStatus(true);
+      throw new Error(error.name === 'AbortError' ? strings.timeout : strings.offline);
+    }
     throw error;
   } finally {
+    signal?.removeEventListener('abort', cancel);
     clearTimeout(timeout);
   }
 }
@@ -82,6 +101,619 @@ function deviceName() {
   return browser ? `${system} · ${browser}` : system;
 }
 
+/* ---------- Live preview ---------- */
+
+// Long polling: the TV holds each request until its screen changes, so a new picture arrives as
+// soon as Luma has drawn it. Poll only while the page or native PiP is visible.
+const screen = document.querySelector('.screen');
+const previewImage = element('preview');
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+let previewUrl;
+let previewFrame = '';
+let previewRunning = false;
+let previewOnScreen = false;
+let previewError = '';
+// Only the paired Remote page polls. Follow the layout until the user explicitly
+// shows or hides the preview, then keep that choice for this page session.
+const wideRemote = window.matchMedia('(min-width: 900px) and (min-height: 541px)');
+let previewChoice;
+let previewEnabled = wideRemote.matches;
+let previewController;
+let previewGeneration = 0;
+const nativePip = iosPreview(element('pip-native'), showRemote, () => setPreview(false));
+
+function clearPreview() {
+  nativePip?.reset();
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
+  previewUrl = undefined;
+  previewFrame = '';
+  previewOnScreen = false;
+  previewError = '';
+  previewImage.classList.remove('ready');
+  previewImage.removeAttribute('src');
+  element('preview-empty').hidden = true;
+  screen.classList.remove('stale');
+  screen.parentElement.classList.remove('behind');
+  showRemote();
+}
+
+async function showFrame(response, generation = previewGeneration) {
+  const frame = response.headers.get('X-Luma-Frame') || '';
+  const onScreen = response.headers.get('X-Luma-On-Screen') !== 'false';
+  const display = response.headers.get('X-Luma-Display') === 'true';
+  const url = URL.createObjectURL(await response.blob());
+  if (generation !== previewGeneration) {
+    URL.revokeObjectURL(url);
+    return;
+  }
+  const image = new Image();
+  image.src = url;
+  try {
+    await image.decode();
+  } catch (error) {
+    URL.revokeObjectURL(url);
+    throw error;
+  }
+  if (generation !== previewGeneration) {
+    URL.revokeObjectURL(url);
+    return;
+  }
+  previewImage.src = url;
+  nativePip?.frame(image);
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
+  previewUrl = url;
+  previewFrame = frame;
+  previewOnScreen = onScreen;
+  previewError = '';
+  previewImage.alt = onScreen || display ? strings.preview : strings.previewBackground;
+  screen.parentElement.classList.toggle('behind', !onScreen && !display);
+  showRemote();
+  previewImage.classList.add('ready');
+  element('preview-empty').hidden = true;
+}
+
+async function refreshPreview() {
+  if (previewRunning) return;
+  previewRunning = true;
+  while (
+    state &&
+    remoteOpen &&
+    previewEnabled &&
+    (document.visibilityState === 'visible' || nativePip?.active)
+  ) {
+    const generation = previewGeneration;
+    const controller = new AbortController();
+    previewController = controller;
+    const timeout = setTimeout(() => controller.abort(), 30000);
+    try {
+      const wait = previewFrame ? '&wait=1' : '';
+      const response = await fetch(`api/preview.jpg?known=${previewFrame}${wait}`, {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (generation !== previewGeneration) continue;
+      connectionStatus(false);
+      if (response.status === 401) {
+        startPairing();
+        break;
+      }
+      if (response.status === 503) {
+        clearPreview();
+        const failure = await response.json();
+        if (generation !== previewGeneration) continue;
+        previewError = String(failure.error ?? strings.previewUnavailable).slice(0, 1024);
+        showRemote();
+      }
+      if (response.status === 200) await showFrame(response, generation);
+      else if (response.status !== 204) throw new Error();
+      screen.classList.remove('stale');
+    } catch (error) {
+      if (generation !== previewGeneration) continue;
+      // A quiet long poll reaching its deadline is normal, not a lost connection.
+      if (error instanceof TypeError) connectionStatus(true);
+      if (previewUrl) {
+        screen.classList.add('stale');
+      } else {
+        element('preview-empty').textContent = strings.previewUnavailable;
+        element('preview-empty').hidden = false;
+      }
+      await sleep(2000);
+    } finally {
+      clearTimeout(timeout);
+      if (previewController === controller) previewController = undefined;
+    }
+  }
+  previewRunning = false;
+}
+
+function stopPreview() {
+  previewGeneration++;
+  previewController?.abort();
+  clearPreview();
+}
+
+function setPreview(enabled) {
+  previewChoice = enabled;
+  previewEnabled = enabled ?? wideRemote.matches;
+  if (!previewEnabled) return stopPreview();
+  showRemote();
+  refreshPreview();
+}
+
+element('preview-toggle').addEventListener('click', () => setPreview(!previewEnabled));
+const pip = pictureInPicture({
+  toolbar: document.querySelector('.remote-top'),
+  panel: element('preview-panel'),
+  handle: element('pip-handle'),
+  size: element('pip-size'),
+  close: element('pip-close'),
+  onClose: () => {
+    setPreview(false);
+    element('preview-toggle').focus();
+  },
+});
+
+element('preview-resume').addEventListener('click', () => {
+  setPreview(true);
+  element('preview-toggle').focus();
+});
+wideRemote.addEventListener('change', () => {
+  if (!nativePip?.active) setPreview(previewChoice);
+});
+
+// A change made here shows up through the open request; this only restarts a stopped loop.
+function schedulePreview() {
+  refreshPreview();
+}
+
+/* ---------- Remote ---------- */
+
+// Buttons, taps on the picture and keyboard keys go to Luma like the TV remote's presses.
+let remoteOpen = false;
+try {
+  remoteOpen = localStorage.getItem('luma-page') === 'remote';
+} catch {
+  // Remembering the remote is only a convenience.
+}
+
+function press(key) {
+  navigator.vibrate?.(8);
+  call('api/key', { key }).catch((error) => {
+    if (error instanceof PairingNeeded) startPairing(error.message);
+    else message(error.message, true);
+  });
+}
+
+function showRemote() {
+  document.body.classList.toggle('remote-view', Boolean(state && remoteOpen));
+  element('stage').hidden = !remoteOpen;
+  element('settings-panel').hidden = remoteOpen;
+  element('remote').hidden = !remoteOpen;
+  element('view-toggle').setAttribute('aria-pressed', String(remoteOpen));
+  element('view-toggle').setAttribute('aria-controls', remoteOpen ? 'settings-panel' : 'stage');
+  element('show-remote').textContent = strings.remote ?? '';
+  element('show-settings').textContent = state?.labels.settings ?? '';
+  const docked = wideRemote.matches;
+  const showPanel = Boolean(state && remoteOpen && !nativePip?.active);
+  element('stage').classList.toggle('docked', docked);
+  element('preview-panel').hidden = !showPanel || !previewEnabled;
+  element('preview-panel').setAttribute(
+    'aria-labelledby',
+    docked ? 'preview-caption' : 'pip-title',
+  );
+  element('preview-resume').hidden = !showPanel || !docked || previewEnabled;
+  element('preview-resume-label').textContent = strings.livePreview ?? '';
+  element('preview-caption').textContent = screen.parentElement.classList.contains('behind')
+    ? strings.previewBackground
+    : (strings.livePreview ?? '');
+  element('pip-native').setAttribute('aria-label', `${strings.livePreview ?? ''} (iOS PiP)`);
+  pip.sync(docked);
+  element('pip-title').textContent = strings.livePreview ?? '';
+  for (const [id, label] of [
+    ['pip-handle', strings.movePreview],
+    ['pip-size', strings.resizePreview],
+    ['pip-close', strings.closePreview],
+  ]) {
+    element(id).setAttribute('aria-label', label ?? '');
+    element(id).title = label ?? '';
+  }
+  element('preview-toggle').setAttribute('aria-expanded', String(previewEnabled));
+  element('preview-toggle').setAttribute(
+    'aria-label',
+    strings.livePreview ?? strings.preview ?? '',
+  );
+  element('preview-toggle').title = strings.livePreview ?? strings.preview ?? '';
+  for (const [id, label] of [
+    ['key-back', strings.back],
+    ['key-home', strings.home],
+    ['key-menu', strings.options],
+  ]) {
+    element(id).setAttribute('aria-label', label ?? '');
+    element(id).title = label ?? '';
+  }
+  // With the TV's remote interface every button works in any app; otherwise inside Luma only.
+  const whole = state?.settings.tv_remote && state.tvRemote === 'ready';
+  const diagnostic = [state?.settings.tv_remote ? state.tvRemoteError : null, previewError]
+    .filter(Boolean)
+    .join('\n');
+  element('tv-remote-error').hidden = !diagnostic;
+  element('tv-remote-error').textContent = diagnostic ?? '';
+  element('tv-remote-error').setAttribute('aria-label', state?.labels.tvRemote ?? '');
+  // Launcher navigation must not depend on fetching video. The TV enforces foreground/privacy.
+  for (const button of element('remote').querySelectorAll('.dpad button, .remote-side button'))
+    button.disabled = !state;
+  for (const [key, label] of Object.entries({
+    up: strings.up,
+    down: strings.down,
+    left: strings.left,
+    right: strings.right,
+    ok: strings.select,
+    volume_up: strings.volumeUp,
+    volume_down: strings.volumeDown,
+    play: strings.play,
+    pause: strings.pause,
+  }))
+    element('remote')
+      .querySelector(`[data-key="${key}"]`)
+      ?.setAttribute('aria-label', label ?? '');
+  for (const [id, label] of [
+    ['keyboard-open', strings.keyboard],
+    ['sleep-open', state?.labels.sleepTimer],
+    ['power-open', strings.powerMenu],
+  ]) {
+    const button = element(id);
+    button.disabled = !whole;
+    button.setAttribute('aria-label', label ?? '');
+    button.title = label ?? '';
+  }
+  element('keyboard-title').textContent = strings.keyboard ?? '';
+  element('power-title').textContent = strings.powerMenu ?? '';
+  for (const button of document.querySelectorAll('[data-close-dialog]'))
+    button.textContent = state?.labels.done ?? '';
+  if (!whole) closeRemoteDialogs();
+  element('tv-keys').hidden = !whole;
+  element('tv-volume').hidden = !whole;
+  element('tv-volume').style.visibility = tvReading ? '' : 'hidden';
+  element('tv-audio').hidden = !whole;
+  element('key-mute').setAttribute('aria-label', state?.labels.mute ?? '');
+  element('key-mute').title = state?.labels.mute ?? '';
+  element('key-mute').setAttribute('aria-pressed', String(Boolean(tvReading?.muted)));
+  element('key-screen').textContent = tvReading?.screen_off
+    ? (state?.labels.screenOn ?? '')
+    : (state?.labels.screenOff ?? '');
+  element('key-screen').title = state?.labels.screenOffHint ?? '';
+  showInputs();
+  showSleep();
+  if (whole && remoteOpen) watchTv();
+  element('key-power').textContent =
+    powerArmed && whole ? `${state.labels.powerOff}?` : (state?.labels.powerOff ?? '');
+  element('tv-text-send').textContent = state?.labels.sendText ?? '';
+  element('tv-text-field').placeholder = state?.labels.textPlaceholder ?? '';
+  screen.classList.toggle('tappable', remoteOpen && previewEnabled && previewOnScreen);
+  screen.title = remoteOpen && previewEnabled && previewOnScreen ? (strings.tapHint ?? '') : '';
+}
+
+let cancelStockSearch;
+function openPage(remote) {
+  cancelStockSearch?.();
+  remoteOpen = remote;
+  closeInputs();
+  closeRemoteDialogs();
+  if (!remote) stopPreview();
+  try {
+    localStorage.setItem('luma-page', remote ? 'remote' : 'settings');
+  } catch {
+    // Remembering the remote is only a convenience.
+  }
+  showRemote();
+  if (!remote && state && tab === 'remote') render();
+  if (remote && previewEnabled) refreshPreview();
+}
+
+element('view-toggle').addEventListener('click', () => openPage(!remoteOpen));
+
+for (const button of element('remote').querySelectorAll('[data-key]')) {
+  button.addEventListener('click', () => press(button.dataset.key));
+}
+
+/* ---------- Whole TV: inputs, volume, picture, sleep timer ---------- */
+
+// The TV's inputs open like on Home, without requiring the TV's remote interface.
+function showInputs() {
+  const button = element('input-open');
+  const menu = element('input-menu');
+  const inputs = state?.inputs ?? [];
+  button.disabled = !inputs.length;
+  button.setAttribute('aria-label', state?.labels.inputs ?? '');
+  button.title = state?.labels.inputs ?? '';
+  if (!inputs.length) closeInputs();
+  const signature = JSON.stringify([
+    state?.labels.inputs,
+    inputs.map(({ id, name, port }) => [id, name, port]),
+  ]);
+  if (menu.dataset.inputs === signature) return;
+  menu.dataset.inputs = signature;
+  menu.replaceChildren(
+    ...inputs.map((input) => {
+      const option = create('button', '', input.name || input.port);
+      option.type = 'button';
+      option.setAttribute('role', 'menuitem');
+      option.addEventListener('click', () => {
+        launch(input.id);
+        closeInputs(true);
+      });
+      return option;
+    }),
+  );
+  if (!menu.hidden) menu.querySelector('button')?.focus();
+}
+
+function closeInputs(focus = false) {
+  element('input-menu').hidden = true;
+  element('input-open').setAttribute('aria-expanded', 'false');
+  if (focus) element('input-open').focus();
+}
+
+function openInputs(last = false) {
+  const menu = element('input-menu');
+  if (!state?.inputs.length) return;
+  menu.hidden = false;
+  menu.style.left = '0px';
+  const bounds = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(12 - bounds.left, Math.min(0, innerWidth - 12 - bounds.right))}px`;
+  const anchor = element('tv-inputs').getBoundingClientRect();
+  const top = Math.max(12, Math.min(anchor.bottom + 8, innerHeight - bounds.height - 12));
+  menu.style.top = `${top - anchor.top}px`;
+  element('input-open').setAttribute('aria-expanded', 'true');
+  const items = menu.querySelectorAll('button');
+  (last ? items[items.length - 1] : items[0])?.focus();
+}
+
+element('input-open').addEventListener('click', () => {
+  if (element('input-menu').hidden) openInputs();
+  else closeInputs();
+});
+element('input-open').addEventListener('keydown', (event) => {
+  if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  openInputs(event.key === 'ArrowUp');
+});
+element('input-menu').addEventListener('keydown', (event) => {
+  if (event.key === 'Tab') {
+    closeInputs(true);
+    event.stopPropagation();
+    return;
+  }
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End', 'Escape'].includes(event.key)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.key === 'Escape') return closeInputs(true);
+  const items = [...element('input-menu').querySelectorAll('button')];
+  const current = items.indexOf(document.activeElement);
+  const next =
+    event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? items.length - 1
+        : (current + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
+  items[next]?.focus();
+});
+document.addEventListener('pointerdown', (event) => {
+  if (!element('tv-inputs').contains(event.target)) closeInputs();
+});
+window.addEventListener('resize', () => closeInputs());
+
+function closeRemoteDialogs() {
+  for (const dialog of document.querySelectorAll('.remote-dialog[open]')) dialog.close();
+}
+
+for (const button of document.querySelectorAll('[data-dialog]')) {
+  const dialog = element(button.dataset.dialog);
+  button.addEventListener('click', () => {
+    if (!state?.settings.tv_remote || state.tvRemote !== 'ready') return;
+    dialog.showModal();
+    button.setAttribute('aria-expanded', 'true');
+    if (dialog.id === 'keyboard-dialog') {
+      element('keyboard-error').hidden = true;
+      element('tv-text-field').focus();
+    }
+  });
+  dialog.addEventListener('close', () => {
+    button.setAttribute('aria-expanded', 'false');
+    if (dialog.id === 'power-dialog') {
+      clearTimeout(powerTimer);
+      powerArmed = false;
+      element('key-power').textContent = state?.labels.powerOff ?? '';
+    }
+  });
+}
+for (const button of document.querySelectorAll('[data-close-dialog]')) {
+  button.addEventListener('click', () => button.closest('dialog').close());
+}
+
+// The TV's volume and picture state, read while the remote is open.
+let tvReading = null;
+let sleepLeft = null;
+let tvWatch = null;
+let volumeHeld = false;
+
+async function tv(change = {}) {
+  try {
+    const result = await call('api/tv', change);
+    tvReading = result.reading;
+    sleepLeft = result.sleepLeft ?? null;
+  } catch (error) {
+    if (error instanceof PairingNeeded) return startPairing(error.message);
+    tvReading = null;
+  }
+  if (!volumeHeld && tvReading) {
+    const slider = element('volume');
+    slider.max = String(tvReading.max_volume);
+    slider.value = String(tvReading.volume);
+    showVolume();
+  }
+  showRemote();
+}
+
+// Polls only while someone looks at the open remote of a TV that allows it.
+function watchTv() {
+  if (tvWatch) return;
+  tv();
+  tvWatch = setInterval(() => {
+    const whole = state?.settings.tv_remote && state.tvRemote === 'ready';
+    if (!whole || !remoteOpen || document.visibilityState !== 'visible') {
+      clearInterval(tvWatch);
+      tvWatch = null;
+      return;
+    }
+    if (!volumeHeld) tv();
+  }, 5000);
+}
+
+function showVolume() {
+  const slider = element('volume');
+  const muted = tvReading?.muted;
+  element('volume-value').textContent = muted ? '🔇' : slider.value;
+  slider.setAttribute('aria-label', state?.labels.volume ?? '');
+  slider.style.setProperty(
+    '--fill',
+    `${(Number(slider.value) / Number(slider.max || 100)) * 100}%`,
+  );
+}
+
+let volumeTimer = null;
+element('volume').addEventListener('input', () => {
+  volumeHeld = true;
+  showVolume();
+  // Follows the finger without sending every step.
+  clearTimeout(volumeTimer);
+  volumeTimer = setTimeout(() => tv({ volume: Number(element('volume').value) }), 120);
+});
+element('volume').addEventListener('change', () => {
+  clearTimeout(volumeTimer);
+  tv({ volume: Number(element('volume').value) }).finally(() => (volumeHeld = false));
+});
+for (const key of ['volume_up', 'volume_down', 'mute']) {
+  element('remote')
+    .querySelector(`[data-key="${key}"]`)
+    .addEventListener('click', () => setTimeout(() => tv(), 350));
+}
+
+element('key-screen').addEventListener('click', () => {
+  navigator.vibrate?.(8);
+  tv({ screen: Boolean(tvReading?.screen_off) });
+});
+
+const SLEEP_CHOICES = [0, 30, 60, 90];
+function showSleep() {
+  const l = state?.labels;
+  if (!l) return;
+  element('sleep-label').textContent = l.sleepTimer;
+  const minutesLeft = sleepLeft === null ? null : Math.max(1, Math.ceil(sleepLeft / 60));
+  // The running timer marks the choice it came from, rounded up to the next one.
+  const current =
+    minutesLeft === null ? 0 : (SLEEP_CHOICES.find((value) => value >= minutesLeft) ?? 90);
+  const choices = element('sleep-choices');
+  choices.setAttribute('aria-label', l.sleepTimer);
+  const labels = SLEEP_CHOICES.map((value) =>
+    value ? l.minutes.replace('{minutes}', value) : l.sleepOff,
+  );
+  const signature = JSON.stringify(labels);
+  if (choices.dataset.labels !== signature) {
+    choices.dataset.labels = signature;
+    choices.replaceChildren(
+      ...SLEEP_CHOICES.map((value) => {
+        const option = create('label');
+        const radio = create('input');
+        radio.type = 'radio';
+        radio.name = 'sleep';
+        radio.checked = value === current;
+        radio.addEventListener('change', () => tv({ sleep: value }));
+        option.append(radio, create('span', '', labels[SLEEP_CHOICES.indexOf(value)]));
+        return option;
+      }),
+    );
+  } else {
+    for (const [index, radio] of [...choices.querySelectorAll('input')].entries())
+      radio.checked = SLEEP_CHOICES[index] === current;
+  }
+  element('sleep-left').textContent =
+    minutesLeft === null ? '' : l.sleepLeft.replace('{minutes}', minutesLeft);
+}
+
+// Turning the TV off from a phone deserves a second tap.
+let powerArmed = false;
+let powerTimer;
+element('key-power').addEventListener('click', () => {
+  if (!powerArmed) {
+    powerArmed = true;
+    element('key-power').textContent = `${state.labels.powerOff}?`;
+    clearTimeout(powerTimer);
+    powerTimer = setTimeout(() => {
+      powerArmed = false;
+      showRemote();
+    }, 4000);
+    return;
+  }
+  powerArmed = false;
+  clearTimeout(powerTimer);
+  press('power');
+  element('power-dialog').close();
+});
+
+element('tv-text').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const field = element('tv-text-field');
+  if (!field.value) return;
+  element('keyboard-error').hidden = true;
+  call('api/text', { text: field.value, enter: true })
+    .then(() => {
+      field.value = '';
+      message(strings.saved);
+    })
+    .catch((error) => {
+      if (error instanceof PairingNeeded) return startPairing(error.message);
+      element('keyboard-error').textContent = error.message;
+      element('keyboard-error').hidden = false;
+    });
+});
+
+// A tap on the picture clicks the same spot on the TV, like the Magic Remote's pointer.
+previewImage.addEventListener('click', (event) => {
+  if (!remoteOpen || !previewEnabled || !previewOnScreen) return;
+  const box = previewImage.getBoundingClientRect();
+  const x = ((event.clientX - box.left) / box.width) * 1920;
+  const y = ((event.clientY - box.top) / box.height) * 1080;
+  navigator.vibrate?.(8);
+  call('api/tap', { x, y }).catch((error) => message(error.message, true));
+});
+
+// On a computer the keyboard works too, unless someone is typing in a field.
+document.addEventListener('keydown', (event) => {
+  if (!state || !remoteOpen || event.altKey || event.ctrlKey || event.metaKey) return;
+  // Dialog keys belong to the browser: Escape closes and Enter activates its controls.
+  if (document.querySelector('dialog[open]')) return;
+  if (!element('input-menu').hidden) return;
+  if (event.target.closest?.('input, select, textarea')) return;
+  if (event.target.closest?.('[data-pip-handle]')) return;
+  if (event.key === 'Enter' && event.target.closest?.('button')) return;
+  const key = {
+    ArrowUp: 'up',
+    ArrowDown: 'down',
+    ArrowLeft: 'left',
+    ArrowRight: 'right',
+    Enter: 'ok',
+    Backspace: 'back',
+    Escape: 'back',
+    Home: 'home',
+    h: 'home',
+  }[event.key];
+  if (!key) return;
+  event.preventDefault();
+  press(key);
+});
+
 /* ---------- Controls ---------- */
 
 function create(tag, className, text) {
@@ -95,6 +727,34 @@ function title(text) {
   return create('span', 'title', text);
 }
 
+function resetDialog(trigger, id, headingText, hintText, onReset) {
+  const { labels } = state;
+  const dialog = create('dialog', 'remote-dialog reset-dialog');
+  dialog.id = id;
+  trigger.setAttribute('aria-haspopup', 'dialog');
+  trigger.addEventListener('click', () => dialog.showModal());
+  const heading = create('h2', '', headingText);
+  heading.id = id + '-title';
+  const hint = create('p', 'muted', hintText);
+  hint.id = id + '-hint';
+  dialog.setAttribute('aria-labelledby', heading.id);
+  dialog.setAttribute('aria-describedby', hint.id);
+  const actions = create('div', 'pairing-info-actions');
+  const cancel = create('button', 'pill-button', labels.cancel);
+  cancel.type = 'button';
+  cancel.autofocus = true;
+  cancel.addEventListener('click', () => dialog.close());
+  const confirm = create('button', 'pill-button strong', labels.reset);
+  confirm.type = 'button';
+  confirm.addEventListener('click', () => {
+    dialog.close();
+    onReset();
+  });
+  actions.append(cancel, confirm);
+  dialog.append(heading, hint, actions);
+  return dialog;
+}
+
 function toggleRow(key, label) {
   const row = create('label', 'row inline');
   const holder = create('span', 'switch');
@@ -103,45 +763,22 @@ function toggleRow(key, label) {
   input.role = 'switch';
   input.checked = state.settings[key];
   input.setAttribute('aria-label', label);
-  input.addEventListener('change', () => change(key, input.checked));
+  input.addEventListener('change', () => {
+    if (key === 'web_access' && !input.checked && !confirm(state.labels.disableWebAccess)) {
+      input.checked = true;
+      return;
+    }
+    change(key, input.checked);
+  });
   holder.append(input, create('span'));
   row.append(title(label), holder);
   return row;
 }
 
-function segmentRow(key, label) {
-  const row = create('div', 'row stacked');
-  const group = create('div', 'segments');
-  group.role = 'radiogroup';
-  group.setAttribute('aria-label', label);
-  for (const choice of state.choices[key]) {
-    const option = create('label');
-    const input = create('input');
-    input.type = 'radio';
-    input.name = key;
-    input.checked = choice.value === state.settings[key];
-    input.addEventListener('change', () => change(key, choice.value));
-    option.append(input, create('span', '', choice.label));
-    group.append(option);
-  }
-  row.append(title(label), group);
-  return row;
-}
-
 function pickerRow(key, label) {
-  const row = create('label', 'row picker');
-  const current = state.choices[key].find((choice) => choice.value === state.settings[key]);
-  const select = create('select');
-  select.setAttribute('aria-label', label);
-  for (const choice of state.choices[key]) {
-    const option = create('option', '', choice.label);
-    option.value = JSON.stringify(choice.value);
-    option.selected = choice === current;
-    select.append(option);
-  }
-  select.addEventListener('change', () => change(key, JSON.parse(select.value)));
-  row.append(title(label), create('span', 'value', current?.label ?? ''), select);
-  return row;
+  return choiceControl(label, key, state.choices[key], state.settings[key], (value) =>
+    change(key, value),
+  );
 }
 
 // Free text saved when the field is left or Enter is pressed, like the TV's keyboard.
@@ -177,37 +814,27 @@ function switchControl(label, checked, onChange) {
 }
 
 function choiceControl(label, name, choices, value, onChange) {
-  const current = choices.find((choice) => choice.value === value);
-  if (choices.length > 3) {
-    const row = create('label', 'row picker');
-    const select = create('select');
-    select.setAttribute('aria-label', label);
-    for (const choice of choices) {
-      const option = create('option', '', choice.label);
-      option.value = JSON.stringify(choice.value);
-      option.selected = choice === current;
-      select.append(option);
-    }
-    select.addEventListener('change', () => onChange(JSON.parse(select.value)));
-    row.append(title(label), create('span', 'value', current?.label ?? ''), select);
-    return row;
-  }
-  const row = create('div', 'row stacked');
-  const group = create('div', 'segments');
-  group.role = 'radiogroup';
-  group.setAttribute('aria-label', label);
-  for (const choice of choices) {
-    const option = create('label');
-    const input = create('input');
-    input.type = 'radio';
-    input.name = name;
-    input.checked = choice === current;
-    input.addEventListener('change', () => onChange(choice.value));
-    option.append(input, create('span', '', choice.label));
-    group.append(option);
-  }
-  row.append(title(label), group);
+  const row = create('label', 'row picker');
+  row.append(title(label), selectControl(label, name, choices, value, onChange));
   return row;
+}
+
+function selectControl(label, name, choices, value, onChange) {
+  const current = choices.find((choice) => choice.value === value);
+  const select = create('select');
+  select.name = name;
+  select.setAttribute('aria-label', label);
+  for (const choice of choices) {
+    const option = create('option', '', choice.label);
+    option.value = JSON.stringify(choice.value);
+    option.selected = choice === current;
+    option.disabled = choice.disabled === true;
+    select.append(option);
+  }
+  select.addEventListener('change', () => onChange(JSON.parse(select.value)));
+  const control = create('span', 'select-control');
+  control.append(select);
+  return control;
 }
 
 // The TV's gradient row covers two settings: on, subtle (uploaded photos only) or off.
@@ -227,7 +854,7 @@ function gradientRow() {
 }
 
 function choiceRow(key, label) {
-  return state.choices[key].length > 3 ? pickerRow(key, label) : segmentRow(key, label);
+  return pickerRow(key, label);
 }
 
 function wallpapers() {
@@ -241,6 +868,8 @@ function wallpapers() {
     const image = create('img');
     image.loading = 'lazy';
     image.alt = '';
+    image.width = 480;
+    image.height = 270;
     image.src = `api/thumbnail/${encodeURIComponent(background.id)}`;
     button.append(image, create('span', '', background.name || strings.custom));
     button.addEventListener('click', () => change('background', background.id));
@@ -298,6 +927,7 @@ function runAction(action) {
       message(error.message, true);
     }
   });
+  return queue;
 }
 
 /* ---------- Undo ---------- */
@@ -378,6 +1008,216 @@ function homeScreenGuide() {
   return card;
 }
 
+let shortcutAsked = false;
+
+function shortcutSection() {
+  const { labels, choices, system } = state;
+  const value = system.shortcut;
+  if (tab === 'remote' && value === 'unknown' && !shortcutAsked) {
+    shortcutAsked = true;
+    // A failed read can be retried on the next settings poll.
+    runAction('shortcut_status').finally(() => {
+      shortcutAsked = false;
+    });
+  }
+  const loading = value === 'unknown' || value === 'busy';
+  const notice = {
+    conflict: labels.shortcutConflict,
+    blocked: labels.shortcutBlocked,
+    inactive: labels.shortcutInactive,
+    unavailable: labels.shortcutUnavailable,
+  }[value];
+  // A denied update does not tell us the previous selection. Keep Off available
+  // as a real change, even when it is the first choice in the list.
+  const options = choices.shortcut.some((option) => option.value === value)
+    ? choices.shortcut
+    : [
+        { value, label: loading ? labels.pleaseWait : strings.select, disabled: true },
+        ...choices.shortcut,
+      ];
+  const row = choiceControl(labels.remoteShortcut, 'shortcut', options, value, (button) => {
+    select.disabled = true;
+    runAction(`shortcut_${button}`).finally(() => {
+      select.disabled = false;
+    });
+  });
+  const select = row.querySelector('select');
+  select.disabled = loading || system.button_mapper?.busy === true;
+  const help = create('p', 'hint', labels.remoteShortcutHelp);
+  row.id = 'remote-shortcut';
+  help.id = 'shortcut-help';
+  select.setAttribute('aria-describedby', help.id);
+  if (!notice) return group(null, row, help);
+  const warning = create('p', 'hint', notice);
+  warning.id = 'shortcut-notice';
+  warning.setAttribute('role', 'alert');
+  select.setAttribute('aria-describedby', `${warning.id} ${help.id}`);
+  return group(null, row, warning, help);
+}
+
+// Commands refer to the displayed revision. Never replay a tap against a
+// newer set of rows, even when the TV is still handling the last command.
+function buttonMapperSection() {
+  const { labels, system } = state;
+  const panel = system.button_mapper;
+  if (!panel || (panel.root && panel.busy && !panel.rows.length)) {
+    if (!panel && !remoteOpen && !mapperPending) {
+      mapperPending = true;
+      runAction('buttons_open').finally(() => {
+        mapperPending = false;
+      });
+    }
+    const loading = create('div', 'row mapper-row mapper-skeleton');
+    loading.setAttribute('role', 'status');
+    loading.append(create('span', 'sr-only', labels.pleaseWait));
+    return group(null, loading);
+  }
+  const controls = [];
+  const send = (operation) => {
+    if (
+      !state ||
+      mapperPending ||
+      panel?.busy ||
+      state.system.button_mapper?.revision !== panel?.revision
+    )
+      return;
+    mapperPending = true;
+    const enabled = controls.filter((control) => !control.disabled);
+    for (const control of enabled) control.disabled = true;
+    const command = 'buttons_' + panel.revision + '_' + operation;
+    runAction(command).finally(() => {
+      mapperPending = false;
+      for (const control of enabled) control.disabled = false;
+      if (state && tab === 'remote' && document.activeElement === document.body) {
+        const adjust = /^(prev|next)_/.test(operation) ? element('mapper-' + operation) : null;
+        const focus = adjust ?? element('mapper-heading') ?? element('button-mapper');
+        focus?.focus();
+      }
+    });
+  };
+  function button(label, operation, style = 'pill-button') {
+    const node = create('button', style, label);
+    node.type = 'button';
+    node.disabled = Boolean(panel.busy);
+    if (operation) {
+      node.id = 'mapper-' + operation;
+      node.addEventListener('click', () => send(operation));
+    }
+    controls.push(node);
+    return node;
+  }
+  const rows = [];
+  if (!panel.root || panel.title) {
+    const header = create('div', 'mapper-header');
+    if (!panel.root) header.append(button(strings.back, 'back'));
+    if (panel.title) {
+      const heading = create('h3', '', panel.title);
+      heading.tabIndex = -1;
+      heading.id = 'mapper-heading';
+      header.append(heading);
+    }
+    if (!panel.root) header.append(button(labels.close, 'close'));
+    rows.push(header);
+  }
+  if (panel.hint) rows.push(create('p', 'hint', panel.hint));
+  if (panel.root && panel.shortcut) rows.push(shortcutSection());
+  if (panel.message) {
+    const status = create('p', 'hint', panel.message);
+    status.setAttribute('role', 'status');
+    rows.push(status);
+  }
+
+  if (panel.field) {
+    const field = panel.field;
+    const form = create('form', 'row stacked');
+    const label = create('label', 'title', field.label);
+    label.htmlFor = 'mapper-field';
+    // The editor never reads previous field contents into the companion.
+    const input = create(field.multiline ? 'textarea' : 'input', 'text-field');
+    input.id = 'mapper-field';
+    input.name = 'mapper-field';
+    input.autocomplete = 'off';
+    input.autocapitalize = 'off';
+    input.spellcheck = false;
+    input.placeholder = field.placeholder;
+    input.disabled = panel.busy;
+    const error = create('p', 'hint mapper-error');
+    error.id = 'mapper-error';
+    error.setAttribute('role', 'alert');
+    input.setAttribute('aria-describedby', error.id);
+    input.addEventListener('input', () => {
+      error.textContent = '';
+      input.setAttribute('aria-invalid', 'false');
+    });
+    const done = create('button', 'pill-button strong', labels.done);
+    done.type = 'submit';
+    done.disabled = panel.busy;
+    controls.push(input, done);
+    form.append(label, input, error, done);
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (new TextEncoder().encode(input.value).length > 4096) {
+        input.setAttribute('aria-invalid', 'true');
+        error.textContent = labels.mapperTextTooLong;
+        input.focus();
+        return;
+      }
+      send('text_' + input.value);
+    });
+    rows.push(form);
+  } else {
+    panel.rows.forEach((row, index) => {
+      const reset = row.reset === true;
+      const pick = button(
+        '',
+        reset ? null : 'pick_' + index,
+        row.press ? 'mapper-pick mapper-press' : 'mapper-pick',
+      );
+      if (row.disabled) pick.disabled = true;
+      pick.append(title(row.title));
+      if (row.detail) pick.append(create('span', 'muted', row.detail));
+      const line = create(
+        'div',
+        row.group ? 'row mapper-row mapper-group-start' : 'row mapper-row',
+      );
+      line.append(pick);
+      if (row.adjust) {
+        const previous = button('‹', 'prev_' + index);
+        const next = button('›', 'next_' + index);
+        previous.setAttribute('aria-label', strings.left + ' · ' + row.title);
+        next.setAttribute('aria-label', strings.right + ' · ' + row.title);
+        line.append(previous, next);
+      }
+      rows.push(line);
+      if (reset) {
+        rows.push(
+          resetDialog(pick, 'mapper-reset', row.title, labels.mapperResetHint, () => {
+            send('reset_' + index);
+          }),
+        );
+      }
+    });
+  }
+  const section = group(null, ...rows);
+  section.tabIndex = -1;
+  section.id = 'button-mapper';
+  section.setAttribute('aria-busy', String(panel.busy));
+  return section;
+}
+
+// Keep the current settings page inert behind one dialog across status polls.
+function showMapperPrompt() {
+  const dialog = element('mapper-listening');
+  const panel = state.system?.button_mapper;
+  if (remoteOpen || tab !== 'remote' || !panel?.listening) {
+    if (dialog.open) dialog.close();
+    return false;
+  }
+  element('mapper-listening-title').textContent = panel.title;
+  if (!dialog.open) dialog.showModal();
+  return true;
+}
+
 function systemSection() {
   const l = state.labels;
   const system = state.system;
@@ -427,14 +1267,78 @@ function systemSection() {
   ];
 }
 
+function controlCenterSection() {
+  const l = state.labels;
+  return [
+    group(null, create('p', 'hint', l.controlCenterPrivate)),
+    group(
+      l.webAccess,
+      toggleRow('web_access', l.webAccessToggle),
+      create('p', 'hint', l.webAccessToggleHint),
+      toggleRow('tv_remote', l.tvRemote),
+      create(
+        'p',
+        'hint',
+        state.settings.tv_remote
+          ? ({
+              confirm: l.tvRemoteConfirm,
+              ready: l.tvRemoteReady,
+              denied: l.tvRemoteDenied,
+              unavailable: l.tvRemoteUnavailable,
+            }[state.tvRemote] ?? l.tvRemoteHint)
+          : l.tvRemoteHint,
+      ),
+    ),
+    group(l.guestWifi, toggleRow('guest_wifi', l.guestWifi)),
+  ];
+}
+
 let tvInputAsked = false;
 
-// While System is open, follow update checks and refreshes as they run on the TV.
+// Follow system tasks and Control Center switches changed on the TV or another device.
+let mapperPending = false;
 setInterval(() => {
-  if (state && tab === 'system' && document.visibilityState === 'visible') {
+  if (!state || document.visibilityState !== 'visible') return;
+  if (tab === 'system' || tab === 'remote' || tab === 'controlCenter') {
+    if (mapperPending) return;
+    const before = state;
     call('api/settings')
       .then((result) => {
-        if (state) apply(result);
+        // A poll can finish after a mapper action or another settings request.
+        if (mapperPending || state !== before) return;
+        // Replacing a focused native picker closes its menu mid-selection.
+        if (document.activeElement?.name === 'shortcut') return;
+        const panel = state.system?.button_mapper;
+        const shortcutChanged = panel?.root && state.system.shortcut !== result.system.shortcut;
+        if (
+          panel &&
+          panel.revision === result.system?.button_mapper?.revision &&
+          !panel.busy &&
+          !shortcutChanged &&
+          (element('mapper-reset')?.open ||
+            document.activeElement?.closest?.('#button-mapper') ||
+            element('mapper-field')?.value)
+        )
+          return;
+        apply(result);
+      })
+      .catch((error) => {
+        if (state && error instanceof PairingNeeded) startPairing(error.message);
+      });
+  } else if (remoteOpen) {
+    call('api/tv-status')
+      .then(({ enabled, status, error }) => {
+        if (
+          !state ||
+          (state.tvRemote === status &&
+            state.settings.tv_remote === enabled &&
+            state.tvRemoteError === error)
+        )
+          return;
+        state.tvRemote = status;
+        state.tvRemoteError = error;
+        state.settings.tv_remote = enabled;
+        showRemote();
       })
       .catch((error) => {
         if (state && error instanceof PairingNeeded) startPairing(error.message);
@@ -646,6 +1550,11 @@ function thumb(index) {
   return node;
 }
 
+function launch(id) {
+  navigator.vibrate?.(8);
+  call('api/launch', { id }).catch((error) => message(error.message, true));
+}
+
 function arrange(favorites, hidden) {
   state.library.favorites = favorites;
   state.library.hidden = hidden;
@@ -763,6 +1672,7 @@ function appsSection() {
     const remove = iconButton('heart-filled', l.removeFavorite, true, () =>
       unfavorite(id, title(id)),
     );
+    const open = iconButton('open', l.open, undefined, () => launch(id));
     const handle = thumb(index.get(id));
     // The whole row drags, not its buttons. A finger holds briefly first, so a swipe over the
     // list still scrolls; the tile itself drags at once.
@@ -771,7 +1681,7 @@ function appsSection() {
       const hold = event.pointerType === 'touch' && !event.target.closest('.thumb') ? 280 : 0;
       dragFavorite(event, id, row, dock, hold);
     });
-    row.append(handle, create('span', 'title', title(id)), up, down, remove);
+    row.append(handle, create('span', 'title', title(id)), open, up, down, remove);
     dock.append(row);
   });
   if (!shown.length) dock.append(create('p', 'hint', l.makeFavorites));
@@ -783,6 +1693,7 @@ function appsSection() {
     const card = create('div', isHidden ? 'app-card is-hidden' : 'app-card');
     const actions = create('div', 'app-actions');
     actions.append(
+      iconButton('open', l.open, undefined, () => launch(app.id)),
       iconButton(
         favorite ? 'heart-filled' : 'heart',
         favorite ? l.removeFavorite : l.addFavorite,
@@ -967,17 +1878,14 @@ function tileEditor() {
   title.addEventListener('input', () => (tileDraft.title = title.value));
   url.addEventListener('input', () => (tileDraft.url = url.value));
 
-  const methods = create('div', 'segments');
-  for (const method of ['POST', 'GET']) {
-    const option = create('label');
-    const radio = create('input');
-    radio.type = 'radio';
-    radio.name = 'tile-method';
-    radio.checked = tileDraft.method === method;
-    radio.addEventListener('change', () => (tileDraft.method = method));
-    option.append(radio, create('span', '', method));
-    methods.append(option);
-  }
+  const methods = choiceControl(
+    l.requestMethod,
+    'tile-method',
+    ['POST', 'GET'].map((value) => ({ value, label: value })),
+    tileDraft.method,
+    (value) => (tileDraft.method = value),
+  );
+  methods.classList.add('nested');
 
   const icons = create('div', 'tile-icons');
   for (const icon of state.tileIcons) {
@@ -1051,7 +1959,6 @@ function tileEditor() {
   form.append(
     titleField,
     urlField,
-    create('span', 'muted field-label', l.requestMethod),
     methods,
     create('span', 'muted field-label', l.icon),
     icons,
@@ -1191,8 +2098,9 @@ function cellUnder(board, entry, left, top) {
   const pitchX = (box.width - 2 * pad + gapX) / columns;
   const pitchY = (box.height - 2 * pad + gapY) / rows;
   const clamp = (value, max) => Math.min(Math.max(value, 0), max);
+  const physicalColumn = clamp(Math.round((left - box.left - pad) / pitchX), columns - entry.width);
   return {
-    column: clamp(Math.round((left - box.left - pad) / pitchX), columns - entry.width),
+    column: style.direction === 'rtl' ? columns - entry.width - physicalColumn : physicalColumn,
     row: clamp(Math.round((top - box.top - pad) / pitchY), rows - entry.height),
   };
 }
@@ -1254,8 +2162,10 @@ function widgetKind(widget) {
 function widgetName(entry) {
   const l = state.labels;
   const kind = widgetKind(entry.widget);
-  const name = { greeting: l.greeting, crypto: l.crypto, stocks: l.stocks }[kind] ?? l.weather;
-  // A not yet created next widget does not count; it only shows as "Add: Weather 2".
+  const name =
+    { greeting: l.greeting, crypto: l.crypto, stocks: l.stocks, favorites: l.favorites }[kind] ??
+    l.weather;
+  // The next available widget (e.g. Weather 2 in the Add picker) does not count yet.
   const more = state.widgets.some(
     (other) =>
       other !== entry &&
@@ -1316,6 +2226,67 @@ function weatherRows(entry) {
   ];
 }
 
+function stockSearch(entry, send) {
+  const l = state.labels;
+  const form = create('form', 'row stacked');
+  const field = create('input', 'text-field');
+  field.type = 'search';
+  field.name = 'stock-query';
+  field.autocomplete = 'off';
+  field.enterKeyHint = 'search';
+  field.maxLength = 40;
+  field.placeholder = 'Apple, AAPL…';
+  field.setAttribute('aria-label', l.stockSearch);
+  const go = create('button', 'pill-button strong', l.stockSearch);
+  go.type = 'submit';
+  const results = create('div', 'stock-results');
+  results.setAttribute('aria-live', 'polite');
+  form.append(field, go);
+  let current;
+  const cancel = () => {
+    current?.abort();
+    current = undefined;
+    results.replaceChildren();
+    if (cancelStockSearch === cancel) cancelStockSearch = undefined;
+  };
+  field.addEventListener('input', cancel);
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    cancelStockSearch?.();
+    const query = field.value.trim();
+    if (!query) {
+      field.focus();
+      return;
+    }
+    const request = new AbortController();
+    current = request;
+    cancelStockSearch = cancel;
+    results.replaceChildren(create('p', 'hint', l.searching));
+    try {
+      const reply = await call('api/stocks', { query }, request.signal);
+      if (request.signal.aborted) return;
+      results.replaceChildren();
+      if (!reply.results.length) results.append(create('p', 'hint', l.stockNoResults));
+      for (const { symbol, name, exchange } of reply.results) {
+        const option = create('button', 'row place');
+        option.type = 'button';
+        option.append(title([symbol, name].filter(Boolean).join(' · ')));
+        if (exchange) option.append(create('span', 'muted', exchange));
+        option.addEventListener('click', () => {
+          cancel();
+          send(symbol, entry.market.currency);
+        });
+        results.append(option);
+      }
+    } catch (error) {
+      if (request.signal.aborted) return;
+      if (error instanceof PairingNeeded) return startPairing(error.message);
+      results.replaceChildren(create('p', 'hint', l.stockSearchFailed));
+    }
+  });
+  return [form, results];
+}
+
 // A crypto or stocks widget: its symbol (checked by the TV) and currency.
 function marketRows(entry) {
   const l = state.labels;
@@ -1337,6 +2308,7 @@ function marketRows(entry) {
   });
   field.addEventListener('keydown', (event) => event.key === 'Enter' && field.blur());
   row.append(title(l.marketSymbol), field);
+  if (widgetKind(entry.widget) === 'stocks') return [row, ...stockSearch(entry, send)];
   return [
     row,
     choiceControl(
@@ -1433,24 +2405,37 @@ function widgetGrid() {
     });
     actions.append(remove);
   }
-  for (const entry of state.widgets.filter((item) => !item.present)) {
-    const add = create('button', 'pill-button', `${l.addWidget}: ${widgetName(entry)}`);
-    add.type = 'button';
-    add.setAttribute('aria-pressed', String(sameWidget(entry.widget, selectedWidget)));
-    add.addEventListener('click', () => {
-      selectedWidget = entry.widget;
-      render();
-    });
-    actions.append(add);
+  const available = state.widgets.filter((entry) => !entry.present);
+  if (available.length) {
+    const adding = selected && !selected.present;
+    const choices = [
+      { label: adding ? l.cancel : l.add, value: null, disabled: !adding },
+      ...available.map((entry) => ({ label: widgetName(entry), value: entry.widget })),
+    ];
+    const picker = selectControl(
+      l.addWidget,
+      'add-widget',
+      choices,
+      adding ? selected.widget : null,
+      (widget) => {
+        selectedWidget = widget;
+        render();
+        const editor = element('sections');
+        const target =
+          editor.querySelector('.grid-cell.allowed') ?? editor.querySelector('[name="add-widget"]');
+        target?.focus();
+      },
+    );
+    actions.append(picker);
   }
-  const reset = create('button', 'pill-button', l.resetWidgets);
+  const reset = create('button', 'pill-button', l.reset);
   reset.type = 'button';
-  reset.addEventListener('click', () => {
+  const dialog = resetDialog(reset, 'widget-reset', l.resetWidgets, l.resetWidgetsHint, () => {
     selectedWidget = null;
     changeWidgets({ action: 'reset' });
   });
   actions.append(reset);
-  wrap.append(board, create('p', 'hint', selected ? l.widgetPlace : l.widgetPick), actions);
+  wrap.append(board, create('p', 'hint', selected ? l.widgetPlace : l.widgetPick), actions, dialog);
   return wrap;
 }
 
@@ -1500,41 +2485,28 @@ function inputCard(input) {
   name.addEventListener('change', () => changeInput(input, { name: name.value.trim() }));
   name.addEventListener('keydown', (event) => event.key === 'Enter' && name.blur());
 
-  const modes = create('div', 'segments');
-  modes.role = 'radiogroup';
-  for (const choice of state.choices.input_mode) {
-    const option = create('label');
-    option.title = choice.hint;
-    const radio = create('input');
-    radio.type = 'radio';
-    radio.name = `mode-${input.id}`;
-    radio.checked = choice.value === input.mode;
-    radio.addEventListener('change', () => changeInput(input, { mode: choice.value }));
-    option.append(radio, create('span', '', choice.label));
-    modes.append(option);
-  }
+  const modes = choiceControl(
+    l.inputVisibility,
+    `mode-${input.id}`,
+    state.choices.input_mode,
+    input.mode,
+    (value) => changeInput(input, { mode: value }),
+  );
+  modes.classList.add('nested');
   const hint = create(
     'p',
     'hint inline-hint',
     state.choices.input_mode.find((choice) => choice.value === input.mode)?.hint ?? '',
   );
 
-  const picker = create('label', 'row picker nested');
-  const current = state.choices.input_icon.find((choice) => choice.value === input.icon);
-  const select = create('select');
-  select.setAttribute('aria-label', l.inputIcon);
-  for (const choice of state.choices.input_icon) {
-    const option = create('option', '', choice.label);
-    option.value = choice.value;
-    option.selected = choice === current;
-    select.append(option);
-  }
-  select.addEventListener('change', () => changeInput(input, { icon: select.value }));
-  picker.append(
-    create('span', 'title', l.inputIcon),
-    create('span', 'value', current?.label ?? ''),
-    select,
+  const picker = choiceControl(
+    l.inputIcon,
+    `icon-${input.id}`,
+    state.choices.input_icon,
+    input.icon,
+    (value) => changeInput(input, { icon: value }),
   );
+  picker.classList.add('nested');
 
   card.append(head, name, modes, hint, picker);
   return card;
@@ -1571,6 +2543,7 @@ function sections() {
         toggleRow('smooth_drawer_fade', l.smoothDrawerFade),
       ),
     ],
+    controlCenter: controlCenterSection,
     apps: appsSection,
     ...(state.inputs.length
       ? { inputs: () => state.inputs.map(inputCard).map((card) => group(null, card)) }
@@ -1602,50 +2575,59 @@ function sections() {
       ...widgetCards(),
       group(l.shortcuts, ...tileRows()),
     ],
+    remote: () => [buttonMapperSection()],
     system: systemSection,
   };
 }
 
-// One row while every label fits, otherwise two even rows; never a bar that hides tabs.
-function fitTabs() {
-  const tabs = element('tabs');
-  tabs.style.setProperty('--tab-columns', String(Math.ceil(tabs.children.length / 2)));
-  tabs.classList.remove('two-rows');
-  if (tabs.scrollWidth > tabs.clientWidth + 1) tabs.classList.add('two-rows');
+// Desktop sidebar and mobile select share one category and the same persistence.
+function selectCategory(key, focusSidebar = false) {
+  if (!state || !Object.hasOwn(sections(), key)) return;
+  tab = key;
+  try {
+    localStorage.setItem('luma-tab', key);
+  } catch {
+    // Category persistence is optional in private windows.
+  }
+  render();
+  if (focusSidebar) element('tabs').querySelector('[aria-current="page"]')?.focus();
 }
 
-addEventListener('resize', () => {
-  if (state) fitTabs();
-});
-// The page font arrives after the first layout and is wider than the fallback.
-document.fonts?.ready.then(() => {
-  if (state) fitTabs();
-});
+element('category-select').addEventListener('change', (event) =>
+  selectCategory(event.target.value),
+);
 
-function render() {
+function renderCategories(all) {
   const l = state.labels;
-  const all = sections();
-  if (!Object.hasOwn(all, tab)) tab = 'general';
   const tabs = element('tabs');
+  tabs.setAttribute('aria-label', l.settings);
+  element('category-label').textContent = l.settings;
+  const categories = Object.keys(all);
   tabs.replaceChildren(
-    ...Object.keys(all).map((key) => {
+    ...categories.map((key) => {
       const button = create('button', '', l[key]);
       button.type = 'button';
-      button.role = 'tab';
-      button.setAttribute('aria-selected', String(key === tab));
-      button.addEventListener('click', () => {
-        tab = key;
-        try {
-          localStorage.setItem('luma-tab', key);
-        } catch {
-          // Remembering the tab is only a convenience.
-        }
-        render();
-      });
+      button.setAttribute('aria-current', key === tab ? 'page' : 'false');
+      button.addEventListener('click', () => selectCategory(key, true));
       return button;
     }),
   );
-  fitTabs();
+  element('category-select').replaceChildren(
+    ...categories.map((key) => {
+      const option = create('option', '', l[key]);
+      option.value = key;
+      option.selected = key === tab;
+      return option;
+    }),
+  );
+}
+
+function render() {
+  cancelStockSearch?.();
+  if (showMapperPrompt()) return;
+  const all = sections();
+  if (!Object.hasOwn(all, tab)) tab = 'general';
+  renderCategories(all);
   const rows = all[tab]();
   if (!homeGuideDismissed || tab === 'system') {
     const guide = homeScreenGuide();
@@ -1655,24 +2637,37 @@ function render() {
   element('sections').replaceChildren(...rows);
   element('device').textContent = strings.pairedAs.replace('{device}', state.device);
   element('forget').textContent = strings.unpair;
-  element('backdrop').style.backgroundImage =
-    `url("api/thumbnail/${encodeURIComponent(state.settings.background)}")`;
+  element('pairing-info-open').setAttribute('aria-label', state.labels.webAccess);
+  element('pairing-info-open').title = state.labels.webAccess;
+  element('pairing-info-title').textContent = state.labels.webAccess;
+  element('pairing-info-hint').textContent = state.labels.webAccessToggleHint;
+  element('pairing-info-close').textContent = state.labels.done;
+  showRemote();
   document.documentElement.lang = strings.lang || 'en';
+  document.documentElement.dir = strings.lang === 'he' ? 'rtl' : 'ltr';
 }
 
 function show(view) {
+  element('view-toggle').hidden = view !== 'app';
+  element('pairing-info-open').hidden = view !== 'app';
+  if (view !== 'app' && element('pairing-info').open) element('pairing-info').close();
+  if (view !== 'app') closeRemoteDialogs();
+  if (view !== 'app') closeInputs();
   element('pair').hidden = view !== 'pair';
   element('app').hidden = view !== 'app';
-  // A hidden bar has no width to measure, so check again once it shows.
-  if (view === 'app' && state) fitTabs();
 }
 
 function apply(result) {
+  const previousRevision = state?.system?.button_mapper?.revision;
   state = result;
   strings = result.strings;
   const focused = document.activeElement;
   // Rebuilding while someone types would drop their cursor.
-  if (focused?.classList.contains('text-field')) return;
+  if (
+    focused?.classList.contains('text-field') &&
+    (focused.name !== 'mapper-field' || previousRevision === result.system?.button_mapper?.revision)
+  )
+    return;
   // Nor may it pull the piece out from under a finger mid-drag; the drop renders.
   if (dragging) return;
   render();
@@ -1690,10 +2685,23 @@ function changeMany(values) {
   if (key === 'background' || key === 'weather_show_icon') render();
   // Changes go out one at a time, in order, so the TV ends on the last one.
   queue = queue.then(async () => {
+    if (!state) return;
     message(strings.saving, false, true);
     try {
-      apply(await call('api/settings', next));
+      const explicit = ['tv_remote', 'web_access', 'guest_wifi', 'hour_24'].includes(key);
+      const route = explicit ? `api/settings?change=${key}` : 'api/settings';
+      const result = await call(route, next);
+      if (key === 'web_access' && !result.settings.web_access) {
+        startPairing();
+        element('pair-form').hidden = true;
+        element('pair-title').textContent = result.labels.webAccessToggle;
+        element('pair-intro').textContent = result.labels.webAccessDisabled;
+        message('');
+        return;
+      }
+      apply(result);
       message(key === 'text_rendering' ? strings.restart : strings.saved);
+      schedulePreview();
     } catch (error) {
       if (error instanceof PairingNeeded) return startPairing(error.message);
       message(error.message, true);
@@ -1705,10 +2713,22 @@ function changeMany(values) {
 /* ---------- Pairing ---------- */
 
 function startPairing(note = '') {
+  cancelStockSearch?.();
+  const mapperField = element('mapper-field');
+  if (mapperField) mapperField.value = '';
   state = undefined;
+  powerArmed = false;
+  tvReading = null;
+  sleepLeft = null;
+  clearTimeout(volumeTimer);
+  element('tv-text-field').value = '';
+  previewChoice = undefined;
+  previewEnabled = wideRemote.matches;
+  stopPreview();
   element('pair-title').textContent = strings.pairTitle;
   element('pair-intro').textContent = strings.pairIntro;
   element('pair-button').textContent = strings.pair;
+  element('pair-form').hidden = false;
   show('pair');
   if (note) message(note, true);
   element('pin').focus();
@@ -1731,6 +2751,7 @@ async function pair(pin) {
 async function load() {
   try {
     apply(await call('api/settings'));
+    refreshPreview();
   } catch (error) {
     if (error instanceof PairingNeeded) {
       startPairing();
@@ -1740,25 +2761,55 @@ async function load() {
   }
 }
 
+element('reconnect').addEventListener('click', async () => {
+  const button = element('reconnect');
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    await load();
+  } finally {
+    button.disabled = false;
+  }
+});
+
 element('pair-form').addEventListener('submit', (event) => {
   event.preventDefault();
   pair(element('pin').value);
 });
 
+element('pairing-info-open').addEventListener('click', () => {
+  if (!state) return;
+  element('pairing-info-error').hidden = true;
+  element('pairing-info').showModal();
+});
+
+element('pairing-info-close').addEventListener('click', () => element('pairing-info').close());
+
 element('forget').addEventListener('click', async () => {
+  const button = element('forget');
+  if (button.disabled) return;
+  button.disabled = true;
+  element('pairing-info-error').hidden = true;
   try {
     await call('api/forget', {});
     startPairing();
     message(strings.unpaired);
   } catch (error) {
+    element('pairing-info-error').textContent = error.message;
+    element('pairing-info-error').hidden = false;
     message(error.message, true);
+  } finally {
+    button.disabled = false;
   }
 });
 
 // Settings changed with the remote show up when the page comes back into view.
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && state) load();
+  else if (!nativePip?.active) stopPreview();
 });
+window.addEventListener('pagehide', stopPreview);
+window.addEventListener('pagehide', () => cancelStockSearch?.());
 
 async function start() {
   try {
@@ -1774,6 +2825,7 @@ async function start() {
   // An already paired device just opens its settings.
   try {
     apply(await call('api/settings'));
+    refreshPreview();
   } catch (error) {
     if (error instanceof PairingNeeded) pair(pin);
     else message(error.message, true);

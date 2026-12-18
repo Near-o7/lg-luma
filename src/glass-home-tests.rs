@@ -19,21 +19,28 @@ fn inputs_have_their_own_sidebar_section_directly_below_apps() {
         SETTINGS_ORDER,
         [
             0,
+            crate::state::CONTROL_CENTER_SECTION,
             APPS_SECTION,
             INPUTS_SECTION,
             1,
             WIDGETS_SECTION,
+            crate::state::REMOTE_SECTION,
             crate::state::SYSTEM_SECTION
         ]
     );
     let mut state = ready();
     state.open(2);
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
+    assert_eq!(
+        state.focus,
+        Target::Sidebar(crate::state::CONTROL_CENTER_SECTION)
+    );
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Sidebar(APPS_SECTION));
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Sidebar(INPUTS_SECTION));
     let id = state.inventory.inputs[0].id.clone();
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(state.focus, Target::InputMode(id.clone()));
     assert!(state.subpage.is_none());
     state.activate();
@@ -42,7 +49,7 @@ fn inputs_have_their_own_sidebar_section_directly_below_apps() {
     assert!(state.subpage.is_none());
     assert_eq!(state.focus, Target::InputMode(id));
     assert_eq!(state.section, INPUTS_SECTION);
-    state.direction(Direction::Left, &controls(&state));
+    state.navigate(Direction::Left);
     assert_eq!(state.focus, Target::Sidebar(INPUTS_SECTION));
     state.pointer_focus(Target::Sidebar(WIDGETS_SECTION));
     assert!(
@@ -57,11 +64,11 @@ fn widget_toolbar_pills_are_fixed_ordered_and_remote_and_pointer_accessible() {
     let mut state = ready();
     state.open(2);
     state.pointer_focus(Target::Sidebar(crate::state::WIDGETS_SECTION));
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(state.focus, Target::WidgetAdd);
-    state.direction(Direction::Left, &controls(&state));
+    state.navigate(Direction::Left);
     assert_eq!(state.focus, Target::WidgetReset);
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(state.focus, Target::WidgetAdd);
     state.activate();
     assert_eq!(
@@ -71,34 +78,22 @@ fn widget_toolbar_pills_are_fixed_ordered_and_remote_and_pointer_accessible() {
     );
     state.back();
     assert_eq!(state.focus, Target::WidgetAdd);
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::WidgetCell(0));
-    state.direction(Direction::Up, &controls(&state));
+    state.navigate(Direction::Up);
     assert_eq!(state.focus, Target::Widget(2));
     state.activate();
     assert_eq!(state.subpage, Some(Subpage::Shortcuts));
     state.back();
     assert_eq!(state.focus, Target::Widget(2));
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(state.focus, Target::WidgetReset);
     for language in crate::i18n::Language::ALL {
         state.preferences.language = language;
-        let rendered = scene(&state);
-        let reset = rendered
-            .controls
-            .iter()
-            .find(|control| control.target == Target::WidgetReset)
-            .unwrap();
-        let add = rendered
-            .controls
-            .iter()
-            .find(|control| control.target == Target::WidgetAdd)
-            .unwrap();
-        let shortcuts = rendered
-            .controls
-            .iter()
-            .find(|control| control.target == Target::Widget(2))
-            .unwrap();
+        let rendered = ltr_scene(&state);
+        let reset = rendered.require_control(&Target::WidgetReset);
+        let add = rendered.require_control(&Target::WidgetAdd);
+        let shortcuts = rendered.require_control(&Target::Widget(2));
         assert_eq!(
             (shortcuts.rect.x, shortcuts.rect.y, shortcuts.rect.h),
             (640., 164.8, 64.)
@@ -117,13 +112,9 @@ fn widget_toolbar_pills_are_fixed_ordered_and_remote_and_pointer_accessible() {
             );
         }
         state.scroll = 100.;
-        let scrolled = scene(&state);
+        let scrolled = ltr_scene(&state);
         for control in [shortcuts, reset, add] {
-            let next = scrolled
-                .controls
-                .iter()
-                .find(|next| next.target == control.target)
-                .unwrap();
+            let next = scrolled.require_control(&control.target);
             assert_eq!((next.rect.x, next.rect.y), (control.rect.x, control.rect.y));
         }
         state.scroll = 0.;
@@ -463,9 +454,9 @@ fn widget_manager_grid_opens_context_menu_from_every_occupied_cell() {
     let mut state = ready();
     state.open(2);
     state.pointer_focus(Target::Sidebar(crate::state::WIDGETS_SECTION));
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Right);
     assert_eq!(state.focus, Target::WidgetAdd);
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::WidgetCell(0));
     assert!(state.subpage.is_none());
     let rendered = scene(&state);
@@ -488,11 +479,7 @@ fn widget_manager_grid_opens_context_menu_from_every_occupied_cell() {
         (11, HomeWidget::Weather),
         (27, HomeWidget::Favorites),
     ] {
-        let control = rendered
-            .controls
-            .iter()
-            .find(|control| control.target == Target::WidgetCell(cell))
-            .unwrap();
+        let control = rendered.require_control(&Target::WidgetCell(cell));
         let (x, y) = control.rect.center();
         assert_eq!(
             state.hit_test(&rendered.controls, x, y),
@@ -664,11 +651,7 @@ fn widget_position_picker_blocks_overlaps_and_out_of_bounds_for_remote_and_point
     }
     let rendered = scene(&state);
     for cell in 0..crate::model::HOME_GRID_CELLS {
-        let control = rendered
-            .controls
-            .iter()
-            .find(|control| control.target == Target::Choice(cell))
-            .unwrap();
+        let control = rendered.require_control(&Target::Choice(cell));
         let (x, y) = control.rect.center();
         assert_eq!(
             state.hit_test(&rendered.controls, x, y),
@@ -896,12 +879,7 @@ fn compact_dock_centers_visible_cards_and_their_pointer_targets() {
                     } else {
                         Target::DockApp(id.clone())
                     };
-                    let r = scene
-                        .controls
-                        .iter()
-                        .find(|c| c.target == target)
-                        .unwrap()
-                        .rect;
+                    let r = scene.require_control(&target).rect;
                     (target, r)
                 })
                 .collect();
@@ -992,35 +970,30 @@ fn lowered_home_dock_keeps_the_drawer_endpoint_and_transition_monotonic() {
 }
 
 #[test]
-fn drawer_has_a_compact_gap_even_with_legacy_caption_preferences() {
-    for names in [false, true] {
-        let mut state = ready();
-        state.preferences.reduced_motion = true;
-        state.preferences =
-            serde_json::from_value(json!({"show_home_names": names, "reduced_motion": true}))
-                .unwrap();
-        state.open(1);
-        let rendered = scene(&state);
-        let bottom = rendered
-            .draw
-            .iter()
-            .find_map(|draw| match draw {
-                Draw::Glass(rect, ..) if rect.x == 60. => Some(rect.y + rect.h),
-                _ => None,
-            })
-            .unwrap();
-        assert!((state.drawer_grid_top() - bottom - 24.).abs() < 0.001);
-        assert_eq!(state.apps_viewport().y, 164.8);
-        state.wheel_scroll(&rendered.controls, Some((900., 900.)), 0., -1000.);
-        let scrolled = scene(&state);
-        let last_bottom = scrolled
-            .controls
-            .iter()
-            .filter(|control| matches!(control.target, Target::App(_)))
-            .map(|control| control.rect.y + control.rect.h)
-            .fold(0., f32::max);
-        assert!((1080. - last_bottom - 24.).abs() < 0.001);
-    }
+fn drawer_has_a_compact_gap_above_and_below_the_grid() {
+    let mut state = ready();
+    state.preferences.reduced_motion = true;
+    state.open(1);
+    let rendered = scene(&state);
+    let bottom = rendered
+        .draw
+        .iter()
+        .find_map(|draw| match draw {
+            Draw::Glass(rect, ..) if rect.x == 60. => Some(rect.y + rect.h),
+            _ => None,
+        })
+        .unwrap();
+    assert!((state.drawer_grid_top() - bottom - 24.).abs() < 0.001);
+    assert_eq!(state.apps_viewport().y, 164.8);
+    state.wheel_scroll(&rendered.controls, Some((900., 900.)), 0., -1000.);
+    let scrolled = scene(&state);
+    let last_bottom = scrolled
+        .controls
+        .iter()
+        .filter(|control| matches!(control.target, Target::App(_)))
+        .map(|control| control.rect.y + control.rect.h)
+        .fold(0., f32::max);
+    assert!((1080. - last_bottom - 24.).abs() < 0.001);
 }
 
 #[test]
@@ -1031,67 +1004,54 @@ fn weather_empty_state_uses_a_large_icon_and_setup_action() {
         Draw::Image(path, rect, ..) | Draw::TintedImage(path, rect, ..) if path.ends_with(&state.preferences.weather_icons.asset("partly-cloudy")) && rect.w == 144. && rect.h == 144.)));
     assert!(rendered.draw.iter().any(|draw| matches!(draw,
         Draw::Text(label, _, style, ..) if label == state.preferences.language.t("setWeatherLocation") && style.size >= 24.)));
-    let setup = rendered
-        .controls
-        .iter()
-        .find(|control| control.target == Target::WeatherConfigure)
-        .unwrap();
+    let setup = rendered.require_control(&Target::WeatherConfigure);
     assert!(setup.rect.h >= 240.);
 }
 
 #[test]
 fn scrolling_drawer_continues_behind_dock_without_obscuring_remote_focus() {
-    for names in [false, true] {
-        let mut state = ready();
-        state.preferences.reduced_motion = true;
-        state.preferences =
-            serde_json::from_value(json!({"show_home_names": names, "reduced_motion": true}))
-                .unwrap();
-        state.open(1);
-        state.scroll = 220.;
-        let rendered = scene(&state);
-        let viewport = state.apps_viewport();
-        assert_eq!(viewport.y, 164.8);
-        let grid_clip = rendered.draw.iter().position(|draw| matches!(draw,
+    let mut state = ready();
+    state.preferences.reduced_motion = true;
+    state.open(1);
+    state.scroll = 220.;
+    let rendered = scene(&state);
+    let viewport = state.apps_viewport();
+    assert_eq!(viewport.y, 164.8);
+    let grid_clip = rendered.draw.iter().position(|draw| matches!(draw,
             Draw::Clip(Some(rect)) if rect.y == viewport.y && rect.x == viewport.x && rect.w == viewport.w)).unwrap();
-        let dock_glass = rendered
-            .draw
-            .iter()
-            .position(|draw| {
-                matches!(draw,
+    let dock_glass = rendered
+        .draw
+        .iter()
+        .position(|draw| {
+            matches!(draw,
             Draw::Glass(rect, ..) if rect.x == 60.)
-            })
-            .unwrap();
-        assert!(
-            grid_clip < dock_glass,
-            "the dock must composite above the scrolling grid"
-        );
-        let pinned = rendered
-            .controls
-            .iter()
-            .find(|control| matches!(control.target, Target::DockApp(_)))
-            .unwrap();
-        let (x, y) = pinned.rect.center();
-        assert_eq!(
-            state.hit_test(&rendered.controls, x, y),
-            Some(pinned.target.clone())
-        );
-        let grid = rendered
-            .controls
-            .iter()
-            .find(|control| matches!(control.target, Target::App(_)))
-            .unwrap();
-        assert!(grid.rect.y < state.drawer_grid_top() - 8.);
-        state.focus = grid.target.clone();
-        assert!(state.reveal_focus(&rendered.controls));
-        let revealed = scene(&state);
-        let selected = revealed
-            .controls
-            .iter()
-            .find(|control| control.target == state.focus)
-            .unwrap();
-        assert!(selected.rect.y >= state.drawer_grid_top() - 8.);
-    }
+        })
+        .unwrap();
+    assert!(
+        grid_clip < dock_glass,
+        "the dock must composite above the scrolling grid"
+    );
+    let pinned = rendered
+        .controls
+        .iter()
+        .find(|control| matches!(control.target, Target::DockApp(_)))
+        .unwrap();
+    let (x, y) = pinned.rect.center();
+    assert_eq!(
+        state.hit_test(&rendered.controls, x, y),
+        Some(pinned.target.clone())
+    );
+    let grid = rendered
+        .controls
+        .iter()
+        .find(|control| matches!(control.target, Target::App(_)))
+        .unwrap();
+    assert!(grid.rect.y < state.drawer_grid_top() - 8.);
+    state.focus = grid.target.clone();
+    assert!(state.reveal_focus(&rendered.controls));
+    let revealed = scene(&state);
+    let selected = revealed.require_control(&state.focus);
+    assert!(selected.rect.y >= state.drawer_grid_top() - 8.);
 }
 
 #[test]
@@ -1197,12 +1157,15 @@ fn taller_favorites_dock_scrolls_with_the_drawer() {
 }
 
 #[test]
-fn settings_sidebar_places_apps_immediately_after_general() {
+fn settings_sidebar_places_control_center_immediately_after_general() {
     let mut state = ready();
     state.open(2);
     let rendered = scene(&state);
     state.direction(Direction::Down, &rendered.controls);
-    assert_eq!(state.focus, Target::Sidebar(APPS_SECTION));
+    assert_eq!(
+        state.focus,
+        Target::Sidebar(crate::state::CONTROL_CENTER_SECTION)
+    );
     let mut sidebar: Vec<_> = rendered
         .controls
         .iter()
@@ -1210,7 +1173,11 @@ fn settings_sidebar_places_apps_immediately_after_general() {
         .collect();
     sidebar.sort_by(|a, b| a.rect.y.total_cmp(&b.rect.y));
     assert_eq!(sidebar[0].target, Target::Sidebar(0));
-    assert_eq!(sidebar[1].target, Target::Sidebar(APPS_SECTION));
+    assert_eq!(
+        sidebar[1].target,
+        Target::Sidebar(crate::state::CONTROL_CENTER_SECTION)
+    );
+    assert_eq!(sidebar[2].target, Target::Sidebar(APPS_SECTION));
 }
 
 #[test]
@@ -1289,7 +1256,7 @@ fn app_settings_gallery_navigates_three_columns_and_opens_existing_popup() {
     state.back();
     assert_eq!(state.focus, Target::App(ids[4].clone()));
     state.focus = Target::App(ids[3].clone());
-    state.direction(Direction::Left, &controls(&state));
+    state.navigate(Direction::Left);
     assert_eq!(state.focus, Target::Sidebar(APPS_SECTION));
 }
 
@@ -1300,11 +1267,7 @@ fn app_gallery_clips_pointer_hits_and_reveals_remote_focus_without_scrolling_sid
     state.open(2);
     state.section = APPS_SECTION;
     let rendered = scene(&state);
-    let first = rendered
-        .controls
-        .iter()
-        .find(|control| control.target == Target::App("netflix".into()))
-        .unwrap();
+    let first = rendered.require_control(&Target::App("netflix".into()));
     assert_eq!(first.rect.h, 202.5);
     assert!(rendered.draw.iter().any(|draw| matches!(draw,
         Draw::TintedImage(path, rect, ..) if path.ends_with("eye-off.lvec") && first.rect.contains(rect.x, rect.y))));
@@ -1334,11 +1297,14 @@ fn control_center_uses_separate_floating_actions_and_preserves_navigation() {
     state.activate();
     let rendered = scene(&state);
     assert_eq!(rendered.controls.len(), 2);
-    for control in &rendered.controls {
-        assert_eq!(control.rect.x + control.rect.w, 1836.);
+    for (index, control) in rendered.controls.iter().enumerate() {
+        assert_eq!(
+            control.rect.x + control.rect.w,
+            if index == 0 { 1748. } else { 1836. }
+        );
         assert!(rendered.draw.iter().any(|draw| matches!(draw,
             Draw::Glass(rect, radius, _) if (rect.x, rect.y, rect.w, rect.h) ==
-                (control.rect.x, control.rect.y, control.rect.w, control.rect.h) && *radius == 28.
+                (control.rect.x, control.rect.y, control.rect.w, control.rect.h) && *radius == control.rect.h / 2.
         )));
     }
     let panel = rendered.modal.unwrap();
@@ -1346,7 +1312,7 @@ fn control_center_uses_separate_floating_actions_and_preserves_navigation() {
         Draw::Glass(rect, ..) if (rect.x, rect.y, rect.w, rect.h) == (panel.x, panel.y, panel.w, panel.h)
     )));
     assert_eq!(state.focus, Target::LumaSettings);
-    state.direction(Direction::Down, &rendered.controls);
+    state.direction(Direction::Left, &rendered.controls);
     assert_eq!(state.focus, Target::TvSettings);
     state.back();
     assert!(state.overlay.is_none());
@@ -1368,15 +1334,11 @@ fn down_opens_drawer_and_back_resets_to_first_favorite() {
     );
     let first = state.favorite_apps()[0].id.clone();
     state.focus = Target::App("youtube.leanback.v4".into());
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.page, Page::Apps);
     assert_eq!(state.drawer_visibility, 1.);
     assert!(!state.apps().iter().any(|app| app.id == "netflix"));
-    assert!(
-        controls(&state)
-            .iter()
-            .any(|control| control.target == Target::DockApp("netflix".into()))
-    );
+    assert!(state.has_control(&Target::DockApp("netflix".into())));
     state.scroll = 500.;
     state.home_scroll = 300.;
     state.back();
@@ -1390,20 +1352,20 @@ fn down_opens_drawer_and_back_resets_to_first_favorite() {
 fn corners_and_weather_setup_are_remote_accessible() {
     let mut state = ready();
     state.focus = Target::App("netflix".into());
-    state.direction(Direction::Up, &controls(&state));
+    state.navigate(Direction::Up);
     assert_eq!(state.focus, state.first_input_target());
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::WeatherConfigure);
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::App("netflix".into()));
-    state.direction(Direction::Up, &controls(&state));
-    state.direction(Direction::Right, &controls(&state));
-    state.direction(Direction::Right, &controls(&state));
+    state.navigate(Direction::Up);
+    state.navigate(Direction::Right);
+    state.navigate(Direction::Right);
     assert_eq!(state.focus, Target::SettingsMenu);
     state.activate();
     assert!(matches!(state.overlay, Some(Overlay::Settings)));
     assert_eq!(controls(&state).len(), 2);
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Left);
     assert_eq!(state.focus, Target::TvSettings);
     assert_eq!(
         state.activate(),
@@ -1418,11 +1380,7 @@ fn input_pills_respect_visibility_and_launch_without_a_dropdown() {
     let mut state = ready();
     let id = state.inventory.inputs[0].id.clone();
     state.inventory.inputs[0].connected = Some(false);
-    assert!(
-        !controls(&state)
-            .iter()
-            .any(|control| control.target == Target::Input(id.clone()))
-    );
+    assert!(!state.has_control(&Target::Input(id.clone())));
     state
         .preferences
         .input_modes
@@ -1469,12 +1427,7 @@ fn input_pills_hug_short_labels_and_center_fitted_text() {
             .input_names
             .insert(id.clone(), title.into());
         let rendered = scene(&state);
-        let pill = rendered
-            .controls
-            .iter()
-            .find(|control| control.target == Target::Input(id.clone()))
-            .unwrap()
-            .rect;
+        let pill = rendered.require_control(&Target::Input(id.clone())).rect;
         widths.push(pill.w);
         let (label_rect, style) = rendered
             .draw
@@ -1567,12 +1520,7 @@ fn input_connection_dot_only_appears_on_hover_remote_focus_or_press() {
         );
         state.overlay = Some(Overlay::Inputs);
         let popup = scene(&state);
-        let row = popup
-            .controls
-            .iter()
-            .find(|control| control.target == target)
-            .unwrap()
-            .rect;
+        let row = popup.require_control(&target).rect;
         assert!(popup.draw.iter().any(|draw| matches!(draw,
             Draw::Shape(rect, radius, _, color) if rect.w == 10. && *radius == 5.
                 && row.contains(rect.x, rect.y) && *color == selected)));
@@ -1610,12 +1558,7 @@ fn remote_navigation_ignores_stale_input_hover() {
 fn clock_is_time_only_and_corner_actions_use_luma_and_settings_icons() {
     let mut state = ready();
     let rendered = scene(&state);
-    let clock = rendered
-        .controls
-        .iter()
-        .find(|control| control.target == Target::SettingsMenu)
-        .unwrap()
-        .rect;
+    let clock = rendered.require_control(&Target::SettingsMenu).rect;
     assert!(!rendered.draw.iter().any(|draw| matches!(draw,
         Draw::TintedImage(_, rect, ..) if clock.contains(rect.x, rect.y))));
     let time = rendered
@@ -1632,14 +1575,10 @@ fn clock_is_time_only_and_corner_actions_use_luma_and_settings_icons() {
     state.activate();
     let menu = scene(&state);
     for (target, icon) in [
-        (Target::LumaSettings, "luma-mark.lvec"),
+        (Target::LumaSettings, "luma-mono.lvec"),
         (Target::TvSettings, "settings.lvec"),
     ] {
-        let action = menu
-            .controls
-            .iter()
-            .find(|control| control.target == target)
-            .unwrap();
+        let action = menu.require_control(&target);
         assert!(menu.draw.iter().any(|draw| matches!(draw,
             Draw::TintedImage(path, rect, ..) if path.ends_with(icon) && action.rect.contains(rect.x, rect.y))));
     }
@@ -1654,12 +1593,7 @@ fn input_status_slot_animates_width_in_and_out_without_refitting_the_label() {
         let target = Target::Input(id.clone());
         let geometry = |state: &State| {
             let rendered = scene(state);
-            let pill = rendered
-                .controls
-                .iter()
-                .find(|control| control.target == target)
-                .unwrap()
-                .rect;
+            let pill = rendered.require_control(&target).rect;
             let label = rendered
                 .draw
                 .iter()
@@ -1729,13 +1663,13 @@ fn reaching_favorites_from_the_drawer_closes_it_and_preserves_the_column() {
                 let grid: Vec<_> = state.apps().iter().map(|app| app.id.clone()).collect();
                 state.focus = Target::App(grid[12 + column].clone());
                 state.scroll = 800.;
-                state.direction(Direction::Up, &controls(&state));
+                state.navigate(Direction::Up);
                 assert_eq!(state.page, Page::Apps);
                 assert_eq!(state.focus, Target::App(grid[6 + column].clone()));
-                state.direction(Direction::Up, &controls(&state));
+                state.navigate(Direction::Up);
                 assert_eq!(state.page, Page::Apps);
                 assert_eq!(state.focus, Target::App(grid[column].clone()));
-                assert!(state.direction(Direction::Up, &controls(&state)).is_empty());
+                assert!(state.navigate(Direction::Up).is_empty());
                 assert_eq!(state.page, Page::Home);
                 assert_eq!(state.focus, Target::App(dock.clone()));
                 assert_eq!(state.scroll, 0.);
@@ -1745,11 +1679,7 @@ fn reaching_favorites_from_the_drawer_closes_it_and_preserves_the_column() {
                     state.drawer_visibility,
                     if reduced_motion { 0. } else { 1. }
                 );
-                assert!(
-                    controls(&state)
-                        .iter()
-                        .any(|control| control.target == state.focus)
-                );
+                assert!(state.has_control(&state.focus));
                 assert_eq!(state.activate(), vec![Effect::Launch(dock)]);
             }
         }
@@ -1779,7 +1709,7 @@ fn up_from_pinned_drawer_row_closes_drawer_and_preserves_header_focus() {
                 } else {
                     Target::SettingsMenu
                 };
-                state.direction(Direction::Up, &controls(&state));
+                state.navigate(Direction::Up);
                 assert_eq!(state.page, Page::Home);
                 assert_eq!(state.focus, expected);
                 assert_eq!(state.scroll, 0.);
@@ -1787,11 +1717,7 @@ fn up_from_pinned_drawer_row_closes_drawer_and_preserves_header_focus() {
                 if reduced_motion {
                     assert_eq!(state.drawer_visibility, 0.);
                 }
-                assert!(
-                    controls(&state)
-                        .iter()
-                        .any(|control| control.target == expected)
-                );
+                assert!(state.has_control(&expected));
             }
         }
     }
@@ -1820,7 +1746,7 @@ fn empty_favorites_and_empty_inventory_still_offer_drawer_and_settings() {
     state.preferences.favorites = Some(vec![]);
     state.open(0);
     assert_eq!(state.focus, Target::App(state.dock_apps()[0].id.clone()));
-    state.direction(Direction::Down, &controls(&state));
+    state.navigate(Direction::Down);
     assert_eq!(state.page, Page::Apps);
     assert!(matches!(state.focus, Target::App(_)));
     state.inventory.apps.clear();
@@ -1828,7 +1754,7 @@ fn empty_favorites_and_empty_inventory_still_offer_drawer_and_settings() {
     assert_eq!(state.focus, Target::SettingsMenu);
     state.back();
     assert_eq!(state.focus, Target::WeatherConfigure);
-    state.direction(Direction::Up, &controls(&state));
+    state.navigate(Direction::Up);
     assert_eq!(state.focus, state.first_input_target());
 }
 
@@ -1843,12 +1769,7 @@ fn drawer_animation_does_not_change_grid_layout_or_scroll_on_open() {
         state.drawer_visibility = progress;
         let rendered = scene(&state);
         assert!(!state.reveal_focus(&rendered.controls));
-        let rect = rendered
-            .controls
-            .iter()
-            .find(|control| control.target == target)
-            .unwrap()
-            .rect;
+        let rect = rendered.require_control(&target).rect;
         if let Some(previous) = previous {
             assert_eq!(
                 (rect.x, rect.y, rect.w, rect.h),
@@ -1938,21 +1859,14 @@ fn settings_move_action_reorders_only_saved_favorites() {
     state.focus = Target::Option(0);
     state.direction(Direction::Down, &actions);
     assert_eq!(state.focus, Target::MoveApp);
-    assert!(
-        controls(&state)
-            .iter()
-            .any(|control| control.target == Target::MoveApp)
-    );
+    assert!(state.has_control(&Target::MoveApp));
     state.focus = Target::MoveApp;
     assert!(state.activate().is_empty());
     assert_eq!(state.page, Page::Home);
     assert_eq!(state.focus, Target::App("netflix".into()));
     assert_eq!(state.moving.as_deref(), Some("netflix"));
     assert!(state.overlay.is_none());
-    assert_eq!(
-        state.direction(Direction::Right, &controls(&state)),
-        vec![Effect::Save]
-    );
+    assert_eq!(state.navigate(Direction::Right), vec![Effect::Save]);
     assert_eq!(
         state.preferences.favorites.as_ref().unwrap(),
         &["amazon", "netflix"]
@@ -1969,11 +1883,7 @@ fn settings_move_action_reorders_only_saved_favorites() {
     manage_apps(&mut state);
     state.focus = Target::App(filler);
     state.options();
-    assert!(
-        !controls(&state)
-            .iter()
-            .any(|control| control.target == Target::MoveApp)
-    );
+    assert!(!state.has_control(&Target::MoveApp));
     state.focus = Target::MoveApp;
     state.activate();
     assert!(state.moving.is_none());
@@ -2050,17 +1960,23 @@ fn modal_cards_use_opaque_gray_surfaces_instead_of_glass() {
 
 #[test]
 fn qr_dialogs_share_one_opaque_background_with_the_quiet_zone_and_logo_plate() {
-    for overlay in [Overlay::WallpaperUpload, Overlay::TileEditor] {
+    let session = crate::companion::Session {
+        url: "http://192.168.1.20:12345/AbCd1234/".into(),
+        qr_size: 21,
+        qr: vec![true; 21 * 21],
+    };
+    for overlay in [
+        Overlay::WallpaperUpload,
+        Overlay::TileEditor,
+        Overlay::GuestWifi {
+            session: session.clone(),
+        },
+    ] {
         let mut state = ready();
         state.preferences.reduced_motion = true;
         state.overlay = Some(overlay);
-        let session = crate::companion::Session {
-            url: "http://192.168.1.20:12345/AbCd1234/".into(),
-            qr_size: 21,
-            qr: vec![true; 21 * 21],
-        };
         state.wallpaper_upload = Some(Ok(session.clone()));
-        state.tile_editor = Some(Ok(session));
+        state.tile_editor = Some(Ok(session.clone()));
         let rendered = scene(&state);
         let fills: Vec<_> = rendered
             .draw
@@ -2097,11 +2013,7 @@ fn hiding_a_docked_app_cannot_leave_focus_on_an_invisible_card() {
     state.activate();
     assert!(state.preferences.hidden.contains(&"netflix".into()));
     assert_ne!(state.focus, Target::DockApp("netflix".into()));
-    assert!(
-        controls(&state)
-            .iter()
-            .any(|control| control.target == state.focus)
-    );
+    assert!(state.has_control(&state.focus));
 }
 
 #[test]

@@ -27,7 +27,6 @@ pub struct App {
     pub id: String,
     pub title: String,
     pub brand: String,
-    pub category: String,
     #[serde(skip)]
     pub icon: Option<crate::app_artwork::Source>,
     /// The interface icon a shortcut tile shows; empty for real apps.
@@ -42,31 +41,29 @@ impl App {
                 id: id.into(),
                 title: title.into(),
                 brand: "custom".into(),
-                category: "Utilities".into(),
                 icon: None,
                 mark: TILE_ICONS[0].0,
             };
         }
-        let identity = format!("{id} {title}").to_lowercase();
-        let generic = [
-            ("kodi", "kodi", "Streaming"),
-            ("moonlight", "moonlight", "Gaming"),
-            ("limelight", "moonlight", "Gaming"),
-            ("game", "gaming", "Gaming"),
-            ("hbchannel", "homebrew", "Utilities"),
-        ]
-        .into_iter()
-        .find_map(|(needle, brand, category)| {
-            contains_word(&identity, needle).then_some((brand, category))
-        })
-        .unwrap_or(("generic", "Utilities"));
-        let (brand, category) =
-            crate::branding::for_app(id).map_or(generic, |brand| (brand.key, brand.category));
+        let brand = crate::branding::for_app(id)
+            .map(|brand| brand.key)
+            .unwrap_or_else(|| {
+                let identity = format!("{id} {title}").to_lowercase();
+                [
+                    ("kodi", "kodi"),
+                    ("moonlight", "moonlight"),
+                    ("limelight", "moonlight"),
+                    ("game", "gaming"),
+                    ("hbchannel", "homebrew"),
+                ]
+                .into_iter()
+                .find_map(|(needle, brand)| contains_word(&identity, needle).then_some(brand))
+                .unwrap_or("generic")
+            });
         Self {
             id: id.into(),
             title: title.into(),
             brand: brand.into(),
-            category: category.into(),
             icon: None,
             mark: "",
         }
@@ -84,7 +81,7 @@ pub struct Input {
 }
 
 impl Input {
-    /// A storage identity, not an application ID or an HDMI source.
+    /// A storage identity, not an application ID or a TV input source.
     pub fn is_usb_storage(&self) -> bool {
         self.id.starts_with("luma.usb.")
     }
@@ -537,7 +534,12 @@ pub struct Preferences {
     pub hidden: Vec<String>,
     pub background: String,
     pub deleted_backgrounds: Vec<String>,
-    pub hour_24: bool,
+    /// The chosen clock format, if any; `None` follows the TV's setting/region, then the language.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock_hour_24: Option<bool>,
+    /// Read-only legacy key from versions that always wrote `"hour_24": false` as the default.
+    #[serde(rename = "hour_24", skip_serializing)]
+    pub legacy_hour_24: Option<bool>,
     pub reduced_motion: bool,
     pub ui_sounds: bool,
     pub show_seconds: bool,
@@ -570,8 +572,14 @@ pub struct Preferences {
     pub subtle_photo_gradient: bool,
     /// Unix seconds of the last automatic or chosen wallpaper change, for the timed modes.
     pub wallpaper_changed: u64,
-    /// Settings › System › Phone & computer: paired devices may change settings.
+    /// Settings › Control Center › Device Pairing: paired devices may change settings.
     pub web_access: bool,
+    /// Local-only guest network credentials; never exposed through companion settings.
+    pub guest_wifi: bool,
+    pub guest_wifi_ssid: String,
+    pub guest_wifi_password: String,
+    /// Device Pairing › Full Control, through the TV's remote-app interface.
+    pub tv_remote: bool,
 }
 
 impl Default for Preferences {
@@ -609,7 +617,8 @@ impl Default for Preferences {
             hidden: vec![],
             background: DEFAULT_BACKGROUND.into(),
             deleted_backgrounds: vec![],
-            hour_24: false,
+            clock_hour_24: None,
+            legacy_hour_24: None,
             reduced_motion: false,
             ui_sounds: false,
             show_seconds: false,
@@ -631,11 +640,49 @@ impl Default for Preferences {
             subtle_photo_gradient: false,
             wallpaper_changed: 0,
             web_access: false,
+            guest_wifi: false,
+            guest_wifi_ssid: String::new(),
+            guest_wifi_password: String::new(),
+            tv_remote: false,
         }
     }
 }
 
 impl Preferences {
+    /// Standard Wi-Fi QR payload. Escape every delimiter, including quotes and backslashes.
+    pub fn guest_wifi_payload(&self) -> Option<String> {
+        let ssid = &self.guest_wifi_ssid;
+        let password = &self.guest_wifi_password;
+        if !self.guest_wifi
+            || ssid.is_empty()
+            || ssid.len() > 32
+            || ssid.chars().any(char::is_control)
+            || (!password.is_empty()
+                && (password.len() < 8
+                    || password.len() > 63
+                    || !password.is_ascii()
+                    || password.chars().any(char::is_control)))
+        {
+            return None;
+        }
+        let escape = |value: &str| {
+            let mut escaped = String::new();
+            for ch in value.chars() {
+                if matches!(ch, '\\' | ';' | ',' | ':' | '"') {
+                    escaped.push('\\');
+                }
+                escaped.push(ch);
+            }
+            escaped
+        };
+        Some(format!(
+            "WIFI:T:{};S:{};P:{};;",
+            if password.is_empty() { "nopass" } else { "WPA" },
+            escape(ssid),
+            escape(password)
+        ))
+    }
+
     pub fn widgets(&self) -> Vec<HomeWidget> {
         HomeWidget::ALL
             .into_iter()
@@ -983,7 +1030,7 @@ impl Preferences {
         self.input_names.get(&input.id).map(String::as_str)
     }
 
-    /// The custom name, otherwise the HDMI port or the storage device's name.
+    /// The custom name, otherwise the TV input port or the storage device's name.
     pub fn input_title<'a>(&'a self, input: &'a Input) -> &'a str {
         self.input_name(input).unwrap_or(if input.is_usb_storage() {
             &input.title
@@ -1153,6 +1200,11 @@ impl Preferences {
         {
             self.greeting_position = HomeWidget::Greeting.default_position();
             self.weather_position = HomeWidget::Weather.default_position();
+        }
+        // Older versions always serialized `"hour_24": false` as the default, so only
+        // legacy `true` carries an unambiguous user choice; `false` migrates to `None`.
+        if self.legacy_hour_24.take() == Some(true) && self.clock_hour_24.is_none() {
+            self.clock_hour_24 = Some(true);
         }
         if std::mem::take(&mut self.legacy_favorites_dock_top) && self.favorites_dock_row.is_none()
         {
@@ -1404,4 +1456,53 @@ pub fn demo_inventory() -> Inventory {
         }
     }
     inventory
+}
+
+/// Shared picker order for the TV and companion. None follows the TV.
+pub const CLOCK_FORMATS: [(Option<bool>, &str); 3] = [
+    (None, "stateAuto"),
+    (Some(false), "hour12"),
+    (Some(true), "hour24"),
+];
+
+/// Regions whose preferred hour cycle is 12-hour (`_preferred` `h`) in CLDR 49 `timeData`, sorted.
+pub(crate) const TWELVE_HOUR_REGIONS: [&str; 99] = [
+    "AE", "AG", "AL", "AS", "AU", "BB", "BD", "BH", "BM", "BN", "BO", "BS", "BT", "CA", "CO", "CR",
+    "CU", "CY", "DJ", "DM", "DO", "DZ", "EC", "EG", "EH", "ER", "ET", "FJ", "FM", "GD", "GH", "GM",
+    "GR", "GT", "GU", "GY", "HK", "HN", "IN", "IQ", "JM", "JO", "KH", "KI", "KN", "KP", "KR", "KW",
+    "KY", "LB", "LC", "LR", "LS", "LY", "MH", "MO", "MP", "MR", "MW", "MX", "MY", "NA", "NI", "NZ",
+    "OM", "PA", "PE", "PG", "PH", "PK", "PR", "PS", "PW", "QA", "SA", "SB", "SD", "SG", "SL", "SO",
+    "SS", "SV", "SY", "SZ", "TC", "TD", "TN", "TO", "TT", "TW", "UM", "US", "VC", "VE", "VG", "VI",
+    "VU", "WS", "YE",
+];
+
+fn locale_region(tag: &str) -> Option<&str> {
+    let base = tag.split(['.', '@']).next()?;
+    let mut subtags = base.split(['-', '_']);
+    if subtags.next().is_none_or(str::is_empty) {
+        return None;
+    }
+    subtags
+        .take_while(|subtag| subtag.len() != 1)
+        .find(|subtag| subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+/// The clock format in the TV's `localeInfo` setting: webOS's own 12/24 choice, else the
+/// region of the formatting locale (`FMT`, which can differ from the menu language), else
+/// of the menu locale, whichever first names a region. None when neither does.
+pub fn tv_hour_24(locale_info: &serde_json::Value) -> Option<bool> {
+    match locale_info.get("clock").and_then(|clock| clock.as_str()) {
+        Some("12") => return Some(false),
+        Some("24") => return Some(true),
+        _ => {}
+    }
+    let locales = locale_info.get("locales")?;
+    let region = ["FMT", "UI"]
+        .iter()
+        .find_map(|key| locale_region(locales.get(key)?.as_str()?))?;
+    Some(
+        TWELVE_HOUR_REGIONS
+            .binary_search(&region.to_ascii_uppercase().as_str())
+            .is_err(),
+    )
 }

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    pub hour_24: bool,
+    pub hour_24: Option<bool>,
     pub show_seconds: bool,
     pub language: Language,
     pub app_sorting: AppSorting,
@@ -44,12 +44,20 @@ pub struct Settings {
     /// With the gradient on: the subtle, photo-aware one for uploaded photos.
     pub subtle_photo_gradient: bool,
     pub text_rendering: TextRendering,
+    /// Remote control for the whole TV; the TV itself asks for permission once.
+    pub tv_remote: bool,
+    /// Disabling access disconnects every browser, but retains trusted devices.
+    #[serde(default)]
+    pub web_access: bool,
+    /// Only the sharing switch is public to paired devices, never network credentials.
+    #[serde(default)]
+    pub guest_wifi: bool,
 }
 
 impl Settings {
     pub fn of(preferences: &Preferences) -> Self {
         Self {
-            hour_24: preferences.hour_24,
+            hour_24: preferences.clock_hour_24,
             show_seconds: preferences.show_seconds,
             language: preferences.language,
             app_sorting: preferences.app_sorting,
@@ -73,6 +81,9 @@ impl Settings {
             wallpaper_gradient: preferences.wallpaper_gradient,
             subtle_photo_gradient: preferences.subtle_photo_gradient,
             text_rendering: preferences.text_rendering,
+            tv_remote: preferences.tv_remote,
+            web_access: preferences.web_access,
+            guest_wifi: preferences.guest_wifi,
         }
     }
 
@@ -146,9 +157,11 @@ pub struct Catalog {
     pub tiles: Vec<crate::model::CustomTile>,
     pub system: SystemStatus,
     pub widgets: Vec<WebWidget>,
+    pub tv_remote: crate::tv_remote::Status,
+    pub tv_remote_error: Option<String>,
 }
 
-/// A Home widget on the 6×4 grid, or off it. Extra weather, crypto and stocks widgets are listed
+/// A Home widget on the 6×5 grid, or off it. Extra weather, crypto and stocks widgets are listed
 /// too, plus one not yet created per kind while there is room for another.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct WebWidget {
@@ -284,7 +297,7 @@ pub enum WidgetChange {
     },
 }
 
-/// Settings › System as the TV shows it right now.
+/// Live status for Settings › System and Settings › Remote.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct SystemStatus {
     pub update_title: String,
@@ -296,7 +309,27 @@ pub struct SystemStatus {
     pub refreshing: bool,
     /// Whether LG lists Luma as a TV input.
     pub tv_input: TvInputStatus,
+    /// Remote button key or temporary status reported by the TV.
+    pub shortcut: String,
+    pub button_mapper: serde_json::Value,
 }
+
+/// Shared by the TV picker, paired page and System action allowlist.
+/// Language::t returns the brand names unchanged.
+pub const SHORTCUT_OPTIONS: &[(&str, &str)] = &[
+    ("off", "stateOff"),
+    ("red", "shortcutRed"),
+    ("green", "shortcutGreen"),
+    ("yellow", "shortcutYellow"),
+    ("blue", "shortcutBlue"),
+    ("netflix", "Netflix"),
+    ("prime", "Prime Video"),
+    ("disney", "Disney+"),
+    ("lg_channels", "LG Channels"),
+    ("rakuten", "Rakuten TV"),
+    ("alexa", "Alexa"),
+    ("home", "webHomeKey"),
+];
 
 /// Settings › System › Show as TV input, as the page shows it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -339,11 +372,16 @@ fn choice<T: Serialize>(value: T, label: &str) -> serde_json::Value {
 /// Page text that is not a setting, in the TV's language. Needed before pairing too.
 pub fn strings(language: Language) -> serde_json::Value {
     let t = |key| language.t(key);
-    serde_json::json!({
+    let mut words = serde_json::json!({
         "lang": serde_json::to_value(language).unwrap_or_default(),
+        "preview": t("webPreview"),
+        "previewUnavailable": t("webPreviewUnavailable"),
+        "previewBackground": t("webPreviewBackground"),
         "saving": t("webSaving"),
         "saved": t("webSaved"),
         "offline": t("webOffline"),
+        "notConnected": t("webNotConnected"),
+        "reconnect": t("webReconnect"),
         "timeout": t("webTimeout"),
         "pairTitle": t("webPairTitle"),
         "pairIntro": t("webPairIntro"),
@@ -359,7 +397,35 @@ pub fn strings(language: Language) -> serde_json::Value {
         "cropHint": t("webCropHint"),
         "uploading": t("webUploading"),
         "deletePhoto": t("webDeletePhoto"),
-    })
+        "remote": t("webRemote"),
+        "moreControls": t("webMoreControls"),
+        "tapHint": t("webTapHint"),
+        "open": t("open"),
+        "back": t("back"),
+        // The remote's house button, named as printed on LG remotes where "Start" would not be.
+        "home": t("webHomeKey"),
+        "options": t("options"),
+    });
+    for (name, key) in [
+        ("livePreview", "webLivePreview"),
+        ("select", "select"),
+        ("movePreview", "webMovePreview"),
+        ("resizePreview", "webResizePreview"),
+        ("closePreview", "webClosePreview"),
+        ("keyboard", "webRemoteKeyboard"),
+        ("powerMenu", "webRemotePower"),
+        ("up", "webRemoteUp"),
+        ("down", "webRemoteDown"),
+        ("left", "webRemoteLeft"),
+        ("right", "webRemoteRight"),
+        ("volumeUp", "webRemoteVolumeUp"),
+        ("volumeDown", "webRemoteVolumeDown"),
+        ("play", "webRemotePlay"),
+        ("pause", "webRemotePause"),
+    ] {
+        words[name] = t(key).into();
+    }
+    words
 }
 
 /// Page labels and the message keys the TV uses for the same words.
@@ -380,6 +446,7 @@ const LABELS: &[(&str, &str)] = &[
     ("inputName", "inputName"),
     ("inputNameHint", "inputNameHint"),
     ("inputIcon", "inputIcon"),
+    ("inputVisibility", "webInputVisibility"),
     ("location", "location"),
     ("cityPostcode", "cityPostcode"),
     ("searchLocations", "searchLocations"),
@@ -404,20 +471,50 @@ const LABELS: &[(&str, &str)] = &[
     ("tileLimit", "tileLimit"),
     ("icon", "icon"),
     ("save", "webSave"),
+    ("open", "open"),
+    ("webAccess", "webAccess"),
+    ("controlCenter", "controlCenter"),
+    ("webAccessToggle", "webAccessToggle"),
+    ("webAccessToggleHint", "webAccessToggleHint"),
+    ("guestWifi", "guestWifi"),
+    ("controlCenterPrivate", "webControlCenterPrivate"),
+    ("disableWebAccess", "webDisableAccess"),
+    ("webAccessDisabled", "webAccessDisabled"),
+    ("tvRemote", "webTvRemote"),
+    ("tvRemoteHint", "webTvRemoteHint"),
+    ("tvRemoteConfirm", "webTvRemoteConfirm"),
+    ("tvRemoteDenied", "webTvRemoteDenied"),
+    ("tvRemoteUnavailable", "webTvRemoteUnavailable"),
+    ("tvRemoteReady", "webTvRemoteReady"),
+    ("powerOff", "webPowerOff"),
+    ("volume", "webVolume"),
+    ("screenOff", "webScreenOff"),
+    ("screenOn", "webScreenOn"),
+    ("screenOffHint", "webScreenOffHint"),
+    ("sleepTimer", "webSleepTimer"),
+    ("sleepOff", "webSleepOff"),
+    ("minutes", "webMinutes"),
+    ("sleepLeft", "webSleepLeft"),
+    ("keyboardHint", "webKeyboardHint"),
     ("undo", "webUndo"),
     ("photoDeleted", "webPhotoDeleted"),
     ("keepUrl", "webKeepUrl"),
     ("favoriteRemoved", "webFavoriteRemoved"),
     ("uploadingCount", "webUploadingCount"),
     ("photosAdded", "webPhotosAdded"),
+    ("mute", "webMute"),
+    ("sendText", "webSendText"),
+    ("textPlaceholder", "webTextPlaceholder"),
     ("refreshApps", "refreshApps"),
     ("refreshNotice", "refreshNotice"),
     ("resetIconCache", "resetIconCache"),
     ("cancel", "cancel"),
     ("general", "interface"),
+    ("settings", "settings"),
     ("background", "background"),
     ("widgets", "widgets"),
     ("system", "system"),
+    ("remote", "webRemote"),
     ("clock", "clock"),
     ("clockFormat", "clockFormat"),
     ("timeFormat", "timeFormat"),
@@ -426,7 +523,10 @@ const LABELS: &[(&str, &str)] = &[
     ("reducedMotion", "reducedMotion"),
     ("uiSounds", "uiSounds"),
     ("greeting", "greeting"),
+    ("add", "webWidgetAdd"),
     ("addWidget", "addWidget"),
+    ("reset", "webWidgetReset"),
+    ("resetWidgetsHint", "webWidgetResetHint"),
     ("removeWidget", "removeWidget"),
     ("resetWidgets", "resetWidgets"),
     ("allWidgetsAdded", "allWidgetsAdded"),
@@ -448,6 +548,16 @@ const LABELS: &[(&str, &str)] = &[
     ("showAppNames", "showAppNames"),
     ("smoothDrawerFade", "smoothDrawerFade"),
     ("tvInput", "tvInput"),
+    ("remoteShortcut", "remoteShortcut"),
+    ("pleaseWait", "pleaseWait"),
+    ("mapperResetHint", "mapperResetHint"),
+    ("close", "close"),
+    ("mapperTextTooLong", "mapperTextTooLong"),
+    ("remoteShortcutHelp", "remoteShortcutHelp"),
+    ("shortcutConflict", "shortcutConflict"),
+    ("shortcutBlocked", "shortcutBlocked"),
+    ("shortcutInactive", "shortcutInactive"),
+    ("shortcutUnavailable", "shortcutUnavailable"),
     ("recentApps", "recentApps"),
     ("greetingName", "name"),
     ("widgetSize", "widgetSize"),
@@ -457,6 +567,9 @@ const LABELS: &[(&str, &str)] = &[
     ("crypto", "crypto"),
     ("stocks", "stocks"),
     ("marketSymbol", "marketSymbol"),
+    ("stockSearch", "stockSearch"),
+    ("stockSearchFailed", "stockSearchFailed"),
+    ("stockNoResults", "stockNoResults"),
     ("currency", "marketCurrency"),
     ("invalidMarketSymbol", "invalidMarketSymbol"),
 ];
@@ -471,7 +584,7 @@ pub fn listing(settings: &Settings, catalog: &Catalog) -> serde_json::Value {
         .map(|(name, key)| ((*name).to_owned(), serde_json::json!(t(key))))
         .collect();
     let choices = serde_json::json!({
-        "hour_24": [choice(false, t("hour12")), choice(true, t("hour24"))],
+        "hour_24": crate::model::CLOCK_FORMATS.map(|(value, key)| choice(value, t(key))),
         "show_seconds": [choice(false, "HH:MM"), choice(true, "HH:MM:SS")],
         "language": Language::ALL
             .iter()
@@ -524,6 +637,9 @@ pub fn listing(settings: &Settings, catalog: &Catalog) -> serde_json::Value {
             choice("subtle", t("gradientSubtle")),
             choice("off", t("stateOff")),
         ],
+        "shortcut": SHORTCUT_OPTIONS.iter()
+            .map(|&(button, label)| choice(button, t(label)))
+            .collect::<Vec<_>>(),
         "text_rendering": TextRendering::ALL
             .iter()
             .map(|item| choice(item, t(item.label_key())))
@@ -546,9 +662,69 @@ pub fn listing(settings: &Settings, catalog: &Catalog) -> serde_json::Value {
         "tileLimit": crate::model::TILE_LIMIT,
         "system": catalog.system,
         "widgets": catalog.widgets,
+        "tvRemote": catalog.tv_remote,
+        "tvRemoteError": catalog.tv_remote_error,
         "grid": { "columns": crate::model::HOME_GRID_COLUMNS, "rows": crate::model::HOME_GRID_ROWS },
         "sheet": { "tiles": crate::view::SHEET_TILES, "columns": crate::view::SHEET_COLUMNS },
         "labels": labels,
         "choices": choices,
     })
+}
+
+#[test]
+fn paired_widget_actions_use_the_selected_language() {
+    for language in Language::ALL {
+        let listing = listing(
+            &Settings {
+                language,
+                ..Settings::default()
+            },
+            &Catalog::default(),
+        );
+        for (label, key) in [
+            ("add", "webWidgetAdd"),
+            ("reset", "webWidgetReset"),
+            ("resetWidgetsHint", "webWidgetResetHint"),
+        ] {
+            assert_eq!(listing["labels"][label], language.t(key));
+        }
+    }
+}
+
+#[test]
+fn paired_shortcuts_use_the_tv_options_and_stay_out_of_preferences() {
+    let mut catalog = Catalog::default();
+    catalog.system.shortcut = "lg_channels".into();
+    for language in Language::ALL {
+        let listing = listing(
+            &Settings {
+                language,
+                ..Settings::default()
+            },
+            &catalog,
+        );
+        assert_eq!(listing["system"]["shortcut"], "lg_channels");
+        assert!(listing["settings"].get("shortcut").is_none());
+        assert!(listing["system"]["button_mapper"].is_null());
+        for key in [
+            "close",
+            "mapperTextTooLong",
+            "done",
+            "pleaseWait",
+            "mapperResetHint",
+        ] {
+            assert_eq!(listing["labels"][key], language.t(key));
+        }
+        assert!(listing["settings"].get("mapper").is_none());
+        let choices = listing["choices"]["shortcut"].as_array().unwrap();
+        assert_eq!(choices.len(), 12);
+        assert_eq!(choices[11], choice("home", language.t("webHomeKey")));
+        assert_eq!(choices[0], choice("off", language.t("stateOff")));
+        assert_eq!(choices[1], choice("red", language.t("shortcutRed")));
+        assert_eq!(choices[8], choice("lg_channels", "LG Channels"));
+        assert_eq!(
+            listing["labels"]["remoteShortcut"],
+            language.t("remoteShortcut")
+        );
+    }
 }
