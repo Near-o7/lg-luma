@@ -312,27 +312,6 @@ impl WeatherStyle {
 
 pub const MAX_HOME_ROWS: u8 = 3;
 pub const HOME_GRID_COLUMNS: usize = 6;
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecentAppsBehavior {
-    ShortPress,
-    #[default]
-    LongPress,
-    Off,
-}
-
-impl RecentAppsBehavior {
-    pub const ALL: [Self; 3] = [Self::ShortPress, Self::LongPress, Self::Off];
-
-    pub fn label_key(self) -> &'static str {
-        match self {
-            Self::ShortPress => "shortPress",
-            Self::LongPress => "longPress",
-            Self::Off => "stateOff",
-        }
-    }
-}
-
 pub const HOME_GRID_ROWS: usize = 5;
 pub const HOME_GRID_CELLS: usize = HOME_GRID_COLUMNS * HOME_GRID_ROWS;
 
@@ -347,7 +326,7 @@ pub enum HomeWidget {
     ExtraCrypto(u8),
     ExtraStocks(u8),
     Favorites,
-    Lua(u8),
+    Lua(u32),
     Shortcut(u8),
 }
 
@@ -502,13 +481,19 @@ pub struct ShortcutPlacement {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Preferences {
+    // A missing field in an existing file predates the first guide. A new
+    // installation starts at the current edition without acknowledging it.
+    #[serde(default)]
+    pub whats_new: crate::whats_new::Receipt,
+    pub show_whats_new: bool,
+    pub update_notifications: bool,
     #[serde(
         rename = "endpoint_positions",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub shortcut_widgets: BTreeMap<u8, ShortcutPlacement>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub lua_widgets: std::collections::BTreeMap<u8, crate::widgets::Installed>,
+    pub lua_widgets: std::collections::BTreeMap<u32, crate::widgets::Installed>,
     pub extra_crypto: Vec<crate::markets::Settings>,
     pub extra_stocks: Vec<crate::markets::Settings>,
     pub extra_weather: Vec<WeatherWidgetSettings>,
@@ -520,7 +505,6 @@ pub struct Preferences {
     pub weather_show_location: bool,
     pub weather_show_icon: bool,
     pub weather_icons: WeatherIconStyle,
-    pub recent_apps_behavior: RecentAppsBehavior,
     pub weather_style: WeatherStyle,
     pub app_sorting: AppSorting,
     pub app_drawer_style: AppDrawerStyle,
@@ -581,6 +565,8 @@ pub struct Preferences {
     pub partial_redraw: Option<bool>,
     #[serde(deserialize_with = "crate::wallpaper_cycle::deserialize")]
     pub wallpaper_cycle: bool,
+    #[serde(deserialize_with = "crate::wallpaper_cycle::deserialize_interval")]
+    pub wallpaper_interval_minutes: crate::wallpaper_cycle::Interval,
     pub wallpaper_gradient: bool,
     /// With the gradient on: uploaded photos get the subtle, photo-aware one instead.
     pub subtle_photo_gradient: bool,
@@ -599,6 +585,9 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            whats_new: crate::whats_new::Receipt::fresh(),
+            show_whats_new: true,
+            update_notifications: true,
             extra_crypto: vec![],
             extra_stocks: vec![],
             lua_widgets: Default::default(),
@@ -613,7 +602,6 @@ impl Default for Preferences {
             weather_show_location: true,
             weather_show_icon: true,
             weather_icons: WeatherIconStyle::default(),
-            recent_apps_behavior: RecentAppsBehavior::default(),
             app_sorting: AppSorting::default(),
             app_drawer_style: AppDrawerStyle::default(),
             show_drawer_app_names: false,
@@ -652,6 +640,7 @@ impl Default for Preferences {
             text_rendering: crate::text_rendering::TextRendering::default(),
             partial_redraw: None,
             wallpaper_cycle: false,
+            wallpaper_interval_minutes: Default::default(),
             wallpaper_gradient: true,
             subtle_photo_gradient: false,
             wallpaper_changed: 0,
@@ -1287,8 +1276,13 @@ impl Preferences {
         self.extra_crypto.truncate(HOME_GRID_CELLS);
         self.extra_stocks.truncate(HOME_GRID_CELLS);
         self.extra_weather.truncate(HOME_GRID_CELLS);
-        self.lua_widgets
-            .retain(|i, s| *i < crate::widgets::LIMIT && s.valid());
+        self.lua_widgets.retain(|_, s| s.valid());
+        for widget in self.lua_widgets.values_mut() {
+            let m = &mut widget.manifest;
+            if m.sizes.is_empty() {
+                m.sizes.push([m.width, m.height]);
+            }
+        }
         for config in &mut self.extra_crypto {
             config.sanitize(HomeWidget::Crypto);
         }

@@ -31,10 +31,13 @@ return ui.column {
 
 - Text options: `size` 10–144, `weight` 100–900, `min` 8–144, `tracking`
   −0.1–0.2, `leading` 1–2, `opacity` 0–1, `color` (`white`, `secondary`,
-  `danger`, `success`), `width`, `height`, `offset` (vertical), `wrap`.
+  `danger`, `success`, `#RGB`, `#RRGGBB` or `#RRGGBBAA`), `width`, `height`, `offset` (vertical), `wrap`.
   `ctx.theme.text`, `.secondary`, `.success` and `.danger` are color names.
+  Hex alpha multiplies opacity. `ui.number` accepts text options. Pass a color
+  to charts as the second argument, e.g. `ui.bars({0.2,0.8}, {color="#60A5FA"})`.
 - `ui.spacer(width)` takes 1–512 logical pixels. `ui.icon(name, options)`
-  accepts `market-up`, `market-down`, `heart`, `grid`, `settings`.
+  accepts the names of all bundled UI icons, without `.svg`. The editor's
+  **Lua SDK · AI** section lists them, e.g. `thermometer`, `wifi`, `clock`.
 - `ui.weatherIcon(name, {size=32, icons="kuankuan"})` accepts `sun`, `moon`,
   `partly-cloudy`, `partly-cloudy-night`, `cloud`, `fog`, `drizzle`, `rain`,
   `snow`, `storm`. Sets: `kuankuan`, `lucide`, `kickstand`, `breezy`.
@@ -44,4 +47,33 @@ return ui.column {
   rows can share a card. Check that they fit the chosen footprint.
 
 Use a 1×1 card for one reading and a 2×1 card for a wider forecast. There is
-no HTML, arbitrary image loading or script-controlled interaction.
+no HTML, event callback or script-controlled focus.
+
+## Lists and details
+
+Use `ui.item("Kitchen · off", {id="kitchen", action="kitchen_on"})` as a
+**top-level** card line. `id` is required and unique per card. Keep it stable
+when reordering. IDs and optional action keys use ASCII identifiers like feed
+names. `detail="..."` adds a native detail view. Label and detail each take
+1–96 single-line characters. An item with both detail and action needs a
+second explicit confirmation. With multiple details, Up/Down browses them;
+Back restores the current item. No action means read-only. Bindings live in the
+[paired editor](networking.md), not in Lua. Never derive an arbitrary binding
+from untrusted feed text; use a small allowlist as in [lights.lua](../examples/lights.lua).
+
+Keep the usual 3/6-line budget. Interactive cards reserve 20 pixels for
+status. Do not use `top` or `center` on their rows, or put items inside a
+layout. Luma manages focus, Back, pointer input and stale/action feedback.
+
+## Composing layouts
+
+Inside `ui.card`, `ui.grid {columns=2, gap=8, ...}` arranges up to six
+items in row-major order. Columns default to the number of items. Use
+`ui.column {...}` in a cell for equal-height rows. `ui.stack {...}` draws
+layers in order in the same space. Children are clipped to their cells.
+Limit nesting to three levels and 32 layout nodes in total.
+
+`ui.badge("LIVE",{color="danger"})` draws a tinted pill. `ui.divider()`
+draws a thin horizontal line centered in its row. `ui.lineChart(values,options)`
+uses sparkline fractions. `ui.image("poster",{width=80,height=120})` fits
+a [configured image](networking.md) inside the rectangle.

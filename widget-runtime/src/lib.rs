@@ -1,8 +1,14 @@
-//! Luma's read-only widget runtime.
+//! Luma's declarative widget runtime. The host owns all I/O and activation.
+mod config;
 mod feed;
 mod layout;
-pub use feed::{fetch, validate_url};
-pub use layout::{Row, Span};
+mod memory;
+mod mirror;
+pub use config::{Field, Kind, Size};
+pub use feed::{Action, Method, fetch, validate_url};
+pub use layout::{ICONS, Row, Span};
+pub use memory::valid_state;
+pub use mirror::validate_mirror;
 use mlua::{
     ChunkMode, Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, VmState,
 };
@@ -10,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     cell::Cell,
+    collections::BTreeMap,
     time::{Duration, Instant},
 };
 
@@ -20,6 +27,30 @@ pub struct Source {
     pub url: String,
     pub lan: bool,
     pub settings: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<Size>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub feeds: BTreeMap<String, Feed>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub images: BTreeMap<String, Feed>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub actions: BTreeMap<String, Action>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mirror: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub inventory: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Feed {
+    pub url: String,
+    #[serde(default)]
+    pub lan: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -32,6 +63,12 @@ pub struct Manifest {
     pub provider: Option<Provider>,
     #[serde(default)]
     pub instance: u8,
+    #[serde(default)]
+    pub sizes: Vec<Size>,
+    #[serde(default)]
+    pub settings: Vec<Field>,
+    #[serde(default)]
+    pub forecast: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,18 +78,53 @@ pub enum Provider {
     Weather,
     Crypto,
     Stocks,
+    Apps,
+    Inputs,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Item {
+    pub id: String,
+    pub label: String,
+    pub detail: Option<String>,
+    pub action: Option<String>,
+}
+
+pub struct Frame {
+    pub manifest: Manifest,
+    pub rows: Vec<Line>,
+    pub state: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Line {
+    Item(Item),
     Text(String),
     Headline(String),
     Caption(String),
+    Row(Row),
+    Layout {
+        kind: String,
+        columns: usize,
+        gap: f32,
+        items: Vec<Line>,
+    },
+    Divider(String),
+    #[serde(untagged)]
+    Chart {
+        #[serde(flatten)]
+        series: Series,
+        color: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Series {
     Progress(f32),
     Bars(Vec<f32>),
     Sparkline(Vec<f32>),
-    Row(Row),
 }
 
 struct Program {
@@ -119,19 +191,46 @@ fn sandbox() -> mlua::Result<(Lua, Table)> {
     Ok((lua, env))
 }
 
+fn valid_key(key: &str) -> bool {
+    (1..=32).contains(&key.len())
+        && key.as_bytes()[0].is_ascii_alphabetic()
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 impl Source {
     pub fn bounded(&self) -> bool {
         !self.code.is_empty()
             && self.code.len() <= 32768
             && self.settings.len() <= 4096
             && validate_url(&self.url, self.lan)
+            && (!self.mirror || (!self.lan && validate_mirror(&self.url)))
+            && self.feeds.len() <= 3
+            && self.images.len() <= 2
+            && self.feeds.iter().chain(&self.images).all(|(name, feed)| {
+                valid_key(name)
+                    && feed.refresh.is_none_or(|s| (60..=86400).contains(&s))
+                    && feed
+                        .auth
+                        .as_deref()
+                        .is_none_or(|key| !feed.lan && valid_key(key))
+                    && !feed.url.is_empty()
+                    && validate_url(&feed.url, feed.lan)
+            })
+            && self.images.values().all(|f| f.auth.is_none())
+            && self.actions.len() <= 12
+            && self
+                .actions
+                .iter()
+                .all(|(name, action)| valid_key(name) && action.valid())
     }
 
     fn program(&self) -> mlua::Result<Program> {
         if !self.bounded() {
-            return Err(invalid("Check Lua size, settings and feed URL"));
+            return Err(invalid(
+                "Check source, settings, URLs, refresh intervals (60..86400) and bindings (3 feeds, 2 images, 12 actions max)",
+            ));
         }
-        let settings = serde_json::from_str::<Value>(if self.settings.is_empty() {
+        let mut settings = serde_json::from_str::<Value>(if self.settings.is_empty() {
             "{}"
         } else {
             &self.settings
@@ -147,8 +246,12 @@ impl Source {
             .set_environment(env)
             .eval()?;
         let name = label(widget.raw_get("name")?, 28)?;
-        let size: Table = widget.raw_get("size")?;
-        let (width, height) = (size.raw_get::<u8>(1)?, size.raw_get::<u8>(2)?);
+        let sizes = config::sizes(&widget)?;
+        let [width, height] = self.size.unwrap_or(sizes[0]);
+        if !sizes.contains(&[width, height]) {
+            return Err(invalid("Choose a declared widget size"));
+        }
+        let fields = config::fields(&widget, &mut settings)?;
         let refresh = widget.raw_get::<Option<u32>>("refresh")?.unwrap_or(300);
         let provider = widget
             .raw_get::<Option<String>>("provider")?
@@ -159,6 +262,18 @@ impl Source {
         let instance = widget
             .raw_get::<Option<u8>>("instance")?
             .unwrap_or_default();
+        let forecast = widget.raw_get::<bool>("forecast")?;
+        if (forecast || self.mirror) && provider != Some(Provider::Weather) {
+            return Err(invalid("forecast and mirror require the weather provider"));
+        }
+        if self.inventory
+            && (!matches!(provider, Some(Provider::Apps | Provider::Inputs))
+                || !self.url.is_empty())
+        {
+            return Err(invalid(
+                "Inventory requires the apps or inputs provider and no primary URL",
+            ));
+        }
         if !(1..=4).contains(&width)
             || !(1..=2).contains(&height)
             || !(60..=86400).contains(&refresh)
@@ -174,6 +289,9 @@ impl Source {
                 refresh,
                 provider,
                 instance,
+                sizes,
+                settings: fields,
+                forecast,
             },
             render: widget.raw_get("render")?,
             settings,
@@ -194,6 +312,16 @@ impl Source {
         data: &Value,
         context: &Value,
     ) -> Result<(Manifest, Vec<Line>), String> {
+        self.render_frame(time, data, context)
+            .map(|f| (f.manifest, f.rows))
+    }
+
+    pub fn render_frame(
+        &self,
+        time: &Value,
+        data: &Value,
+        context: &Value,
+    ) -> Result<Frame, String> {
         self.program()
             .and_then(|p| p.run(time, data, context))
             .map_err(diagnostic)
@@ -205,41 +333,116 @@ fn diagnostic(error: mlua::Error) -> String {
 }
 
 impl Program {
-    fn run(
-        self,
-        time: &Value,
-        data: &Value,
-        context: &Value,
-    ) -> mlua::Result<(Manifest, Vec<Line>)> {
+    fn run(self, time: &Value, data: &Value, context: &Value) -> mlua::Result<Frame> {
         let ctx = self.lua.create_table()?;
         self.lua
             .load(include_str!("context.lua"))
             .call::<()>((ctx.clone(), self.lua.to_value(context)?))?;
         ctx.set("time", self.lua.to_value(time)?)?;
+        let size = self.lua.create_table()?;
+        size.set("width", self.manifest.width)?;
+        size.set("height", self.manifest.height)?;
+        ctx.set("size", size)?;
         ctx.set("settings", self.lua.to_value(&self.settings)?)?;
         ctx.set("data", self.lua.to_value(data)?)?;
         let card: Table = self.render.call(ctx)?;
-        let len = card.raw_len();
-        if !(1..=6).contains(&len) {
+        let state = memory::parse(&card)?;
+        let lines = parse_lines(card, 0, &mut 32)?;
+        if lines.iter().any(|line| matches!(line, Line::Item(_)))
+            && lines
+                .iter()
+                .any(|line| matches!(line, Line::Row(row) if row.top.is_some() || row.center))
+        {
+            return Err(invalid("Interactive cards require equal-height rows"));
+        }
+        if lines.len() > usize::from(self.manifest.height) * 3
+            && !lines
+                .iter()
+                .all(|line| matches!(line,Line::Row(row) if row.top.is_some()))
+        {
             return Err(invalid("Use one to three rows per grid row"));
         }
-        let mut lines = Vec::with_capacity(len);
-        for i in 1..=len {
-            let row = card.raw_get::<Table>(i)?;
-            let fraction = |value: f32| {
-                if (0.0..=1.0).contains(&value) {
-                    Ok(value)
-                } else {
-                    Err(invalid("Expected a fraction from 0 to 1"))
+        Ok(Frame {
+            manifest: self.manifest,
+            rows: lines,
+            state,
+        })
+    }
+}
+
+fn parse_lines(card: Table, depth: usize, budget: &mut usize) -> mlua::Result<Vec<Line>> {
+    let len = card.raw_len();
+    if !(1..=6).contains(&len) || depth > 3 || len > *budget {
+        return Err(invalid("Layout exceeds depth, item or line budget"));
+    }
+    *budget -= len;
+    let mut lines = Vec::with_capacity(len);
+    for i in 1..=len {
+        let row = card.raw_get::<Table>(i)?;
+        let fraction = |value: f32| {
+            if (0.0..=1.0).contains(&value) {
+                Ok(value)
+            } else {
+                Err(invalid("Expected a fraction from 0 to 1"))
+            }
+        };
+        lines.push(match row.raw_get::<String>(1)?.as_str() {
+            "item" if depth == 0 => {
+                let options = row.raw_get::<Table>(3)?;
+                let id = options.raw_get::<String>("id")?;
+                let action = options.raw_get::<Option<String>>("action")?;
+                if !valid_key(&id)
+                    || action.as_deref().is_some_and(|key| !valid_key(key))
+                    || lines
+                        .iter()
+                        .any(|l| matches!(l, Line::Item(other) if other.id == id))
+                {
+                    return Err(invalid("Use unique item IDs and valid named actions"));
                 }
-            };
-            lines.push(match row.raw_get::<String>(1)?.as_str() {
-                "headline" => Line::Headline(label(row.raw_get(2)?, 96)?),
-                "caption" => Line::Caption(label(row.raw_get(2)?, 96)?),
-                "text" => Line::Text(label(row.raw_get(2)?, 96)?),
-                "row" => Line::Row(Row::parse(row.raw_get(2)?)?),
-                "progress" => Line::Progress(fraction(row.raw_get(2)?)?),
-                kind @ ("bars" | "sparkline") => {
+                Line::Item(Item {
+                    id,
+                    action,
+                    label: label(row.raw_get(2)?, 96)?,
+                    detail: options
+                        .raw_get::<Option<String>>("detail")?
+                        .map(|s| label(s, 96))
+                        .transpose()?,
+                })
+            }
+            "headline" => Line::Headline(label(row.raw_get(2)?, 96)?),
+            "caption" => Line::Caption(label(row.raw_get(2)?, 96)?),
+            "text" => Line::Text(label(row.raw_get(2)?, 96)?),
+            "row" => Line::Row(Row::parse(row.raw_get(2)?)?),
+            "divider" => Line::Divider(layout::color(&row.raw_get(2)?)?),
+            kind @ ("grid" | "stack" | "column") => {
+                let items = parse_lines(row.raw_get(2)?, depth + 1, budget)?;
+                let columns = if kind == "grid" {
+                    row.raw_get::<Option<usize>>("columns")?
+                        .unwrap_or(items.len())
+                } else {
+                    1
+                };
+                let gap = row
+                    .raw_get::<Option<f32>>("gap")?
+                    .unwrap_or(if kind == "grid" { 8. } else { 0. });
+                if !(1..=6).contains(&columns) || !(0.0..=48.).contains(&gap) {
+                    return Err(invalid("Invalid columns or gap"));
+                }
+                Line::Layout {
+                    kind: kind.into(),
+                    columns,
+                    gap,
+                    items,
+                }
+            }
+            kind @ ("progress" | "bars" | "sparkline") => {
+                let color = match row.raw_get::<Option<Table>>(3)? {
+                    Some(options) => layout::color(&options)?,
+                    None => "white".into(),
+                };
+                let series = if kind == "progress" {
+                    Series::Progress(fraction(row.raw_get(2)?)?)
+                } else {
                     let values: Table = row.raw_get(2)?;
                     if !(1..=32).contains(&values.raw_len()) {
                         return Err(invalid("Expected 1..32 bars"));
@@ -248,21 +451,15 @@ impl Program {
                         .map(|i| fraction(values.raw_get(i)?))
                         .collect::<mlua::Result<_>>()?;
                     if kind == "bars" {
-                        Line::Bars(samples)
+                        Series::Bars(samples)
                     } else {
-                        Line::Sparkline(samples)
+                        Series::Sparkline(samples)
                     }
-                }
-                _ => return Err(invalid("Unknown row type")),
-            });
-        }
-        if len > usize::from(self.manifest.height) * 3
-            && !lines
-                .iter()
-                .all(|line| matches!(line,Line::Row(row) if row.top.is_some()))
-        {
-            return Err(invalid("Use one to three rows per grid row"));
-        }
-        Ok((self.manifest, lines))
+                };
+                Line::Chart { series, color }
+            }
+            _ => return Err(invalid("Unknown row type")),
+        });
     }
+    Ok(lines)
 }
