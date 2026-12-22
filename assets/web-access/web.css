@@ -458,7 +458,8 @@ select {
   color: var(--focus-ink);
 }
 .remote svg,
-.remote-dialog svg {
+.remote-dialog svg,
+.whats-new-exit svg {
   width: 21px;
   height: 21px;
   fill: none;
@@ -480,7 +481,9 @@ select {
   cursor: default;
 }
 .remote button:focus-visible,
-.remote-dialog button:focus-visible {
+.remote-dialog button:focus-visible,
+.whats-new button:focus-visible,
+#whats-new-open:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 3px;
 }
@@ -1152,8 +1155,8 @@ select {
 
 .switch {
   position: relative;
-  width: 52px;
-  height: 32px;
+  width: 55px;
+  height: 25px;
 }
 .switch input {
   position: absolute;
@@ -1176,11 +1179,10 @@ select {
   position: absolute;
   top: 3px;
   left: 3px;
-  width: 26px;
-  height: 26px;
-  border-radius: 50%;
+  width: 32px;
+  height: 19px;
+  border-radius: 999px;
   background: #fff;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
   content: '';
   transition: transform 0.2s;
 }
@@ -1189,7 +1191,7 @@ select {
 }
 .switch input:checked + span::after {
   background: #2c2c2c;
-  transform: translateX(20px);
+  transform: translateX(17px);
 }
 .switch input:focus-visible + span {
   outline: 2px solid var(--focus);
@@ -1277,18 +1279,31 @@ select {
   position: absolute;
   top: 8px;
   left: 8px;
-  min-width: 28px;
+  width: 28px;
   height: 28px;
-  padding: 0 9px;
+  padding: 0;
   border: 0;
   border-radius: 999px;
   background: rgba(16, 18, 20, 0.72);
   color: var(--ink);
-  font-size: 16px;
-  font-weight: 600;
   cursor: pointer;
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
+}
+.photo-delete::before,
+.photo-delete::after {
+  position: absolute;
+  inset: 0;
+  width: 14px;
+  height: 2px;
+  margin: auto;
+  border-radius: 1px;
+  background: currentColor;
+  content: '';
+  transform: rotate(45deg);
+}
+.photo-delete::after {
+  transform: rotate(-45deg);
 }
 .add-photo {
   align-content: start;
@@ -1443,6 +1458,14 @@ select {
   cursor: pointer;
   transition: background 0.2s;
 }
+#whats-new-updates {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+#whats-new-updates::before {
+  content: '';
+  --icon: url('icon/bell.svg');
+}
+#whats-new-updates::before,
 .glyph {
   width: 18px;
   height: 18px;
@@ -1881,24 +1904,7 @@ select {
   color: var(--ink);
 }
 
-/* Shortcuts */
-.tile-row {
-  grid-template-columns: auto minmax(0, 1fr);
-  justify-items: start;
-  text-align: left;
-  cursor: pointer;
-}
-.tile-text {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-}
-.tile-text .muted {
-  overflow: hidden;
-  font-size: 13px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+/* Invoke Endpoint */
 .tile-editor {
   gap: 10px;
 }
@@ -1939,9 +1945,6 @@ select {
 }
 .pill-button.danger {
   color: var(--danger);
-}
-.add-tile {
-  justify-self: start;
 }
 
 /* Inputs */
@@ -2008,7 +2011,8 @@ select {
   background: var(--glass-strong);
 }
 .pairing-info,
-.remote-dialog {
+.remote-dialog,
+.whats-new {
   width: min(440px, calc(100% - 32px));
   max-height: calc(100dvh - 48px);
   overflow-y: auto;
@@ -2019,8 +2023,73 @@ select {
   color: var(--ink);
 }
 .pairing-info::backdrop,
-.remote-dialog::backdrop {
+.remote-dialog::backdrop,
+.whats-new::backdrop {
   background: rgba(0, 0, 0, 0.65);
+}
+.whats-new[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  width: min(580px, calc(100% - 32px));
+  padding: clamp(16px, 4vw, 24px);
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+.whats-new .pairing-info-header {
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.whats-new .pill-button {
+  min-height: 44px;
+}
+.whats-new .pairing-info-header button:not(.whats-new-exit) {
+  flex: none;
+  width: 44px;
+  padding: 0;
+  font-size: 22px;
+}
+.whats-new-exit {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+.whats-new[dir='rtl'] .whats-new-exit svg {
+  transform: scaleX(-1);
+}
+.whats-new button:hover,
+#whats-new-open:hover {
+  filter: brightness(1.18);
+}
+.whats-new-slide {
+  grid-row: 2;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  line-height: 1.5;
+}
+.whats-new-slide h2 {
+  margin: 12px 0 0;
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 1.2;
+  text-wrap: balance;
+}
+.whats-new-slide p {
+  margin: 14px 0 0;
+}
+.whats-new-slide img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 20px auto 0;
+  border-radius: 10px;
+}
+.whats-new-slide.sign-off,
+.whats-new-credit {
+  text-align: center;
+}
+.whats-new-credit {
+  font-size: 14px;
 }
 .pairing-info-header {
   display: flex;
@@ -2082,13 +2151,59 @@ select {
   max-width: none;
   resize: vertical;
 }
+.lua-option {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 8px;
+  align-items: center;
+}
+.lua-option .hint {
+  grid-column: 2;
+  margin: 0;
+  line-height: 1.5;
+}
 .lua-editor details p {
   user-select: text;
+}
+.lua-editor .tile-actions {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
 }
 .lua-editor .tile-actions input[readonly] {
   flex: 1 1 320px;
   min-width: 0;
   user-select: text;
+}
+.lua-layout {
+  display: grid;
+  min-width: 0;
+  overflow: hidden;
+}
+.lua-stack > * {
+  grid-area: 1 / 1;
+}
+.lua-divider {
+  width: 100%;
+  border: 0;
+  border-top: 1px solid currentColor;
+}
+.lua-item-badge,
+.lua-item-image {
+  border-radius: 12px;
+  padding: 3px 10px;
+  background: color-mix(in srgb, currentColor 20%, transparent);
+}
+.lua-settings {
+  display: grid;
+  gap: 12px;
+}
+.lua-settings:empty {
+  display: none;
+}
+.lua-settings input[type='color'] {
+  height: 44px;
+  padding: 4px;
+  cursor: pointer;
 }
 .lua-preview {
   display: grid;
@@ -2107,6 +2222,10 @@ select {
   align-items: baseline;
   flex-wrap: wrap;
   gap: 8px;
+}
+.lua-white,
+.lua-secondary {
+  color: #f5f5f5;
 }
 .lua-success {
   color: #32d583;
@@ -2130,6 +2249,8 @@ select {
   border-radius: 3px;
 }
 .tv-remote-error {
+  max-height: 36vh;
+  overflow: auto;
   margin: 20px 0 0;
   padding: 14px;
   border: 1px solid var(--hairline);

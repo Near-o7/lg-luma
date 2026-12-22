@@ -55,7 +55,7 @@ fn inputs_have_their_own_sidebar_section_directly_below_apps() {
     assert!(
         !controls(&state)
             .iter()
-            .any(|control| matches!(control.target, Target::Widget(3) | Target::InputMode(_)))
+            .any(|control| matches!(control.target, Target::InputMode(_)))
     );
 }
 
@@ -81,30 +81,19 @@ fn widget_toolbar_pills_are_fixed_ordered_and_remote_and_pointer_accessible() {
     state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::WidgetCell(0));
     state.navigate(Direction::Up);
-    assert_eq!(state.focus, Target::Widget(2));
-    state.activate();
-    assert_eq!(state.subpage, Some(Subpage::Shortcuts));
-    state.back();
-    assert_eq!(state.focus, Target::Widget(2));
-    state.navigate(Direction::Right);
     assert_eq!(state.focus, Target::WidgetReset);
     for language in crate::i18n::Language::ALL {
         state.preferences.language = language;
         let rendered = ltr_scene(&state);
         let reset = rendered.require_control(&Target::WidgetReset);
         let add = rendered.require_control(&Target::WidgetAdd);
-        let shortcuts = rendered.require_control(&Target::Widget(2));
-        assert_eq!(
-            (shortcuts.rect.x, shortcuts.rect.y, shortcuts.rect.h),
-            (640., 164.8, 64.)
-        );
-        assert!(shortcuts.rect.x + shortcuts.rect.w + 20. <= reset.rect.x);
+        assert!(!state.has_control(&Target::TileEditor));
         assert_eq!((reset.rect.y, reset.rect.h), (164.8, 64.));
         assert!(reset.rect.x >= 640.);
         assert!(reset.rect.x + reset.rect.w + 20. <= add.rect.x);
         assert_eq!(add.rect.x + add.rect.w, 1760.);
-        assert!(!shortcuts.scrollable && !reset.scrollable && !add.scrollable);
-        for control in [shortcuts, reset, add] {
+        assert!(!reset.scrollable && !add.scrollable);
+        for control in [reset, add] {
             let (x, y) = control.rect.center();
             assert_eq!(
                 state.hit_test(&rendered.controls, x, y),
@@ -113,7 +102,7 @@ fn widget_toolbar_pills_are_fixed_ordered_and_remote_and_pointer_accessible() {
         }
         state.scroll = 100.;
         let scrolled = ltr_scene(&state);
-        for control in [shortcuts, reset, add] {
+        for control in [reset, add] {
             let next = scrolled.require_control(&control.target);
             assert_eq!((next.rect.x, next.rect.y), (control.rect.x, control.rect.y));
         }
@@ -599,6 +588,56 @@ fn widget_add_is_atomic_cancellable_and_rejects_invalid_placements() {
         WidgetPosition { column: 4, row: 0 }
     );
     assert_eq!(state.focus, Target::WidgetCell(4));
+}
+
+#[test]
+fn lua_widget_configuration_resizes_without_hiding_and_preserves_settings() {
+    use crate::model::{HomeWidget, WidgetPosition};
+    let mut state = ready();
+    state.open(2);
+    state.section = crate::state::WIDGETS_SECTION;
+    let source = luma_widget_runtime::Source {
+        code: include_str!("../skills/luma-widget/examples/adaptive-weather.lua").into(),
+        ..Default::default()
+    };
+    state.preferences.lua_widgets.insert(
+        0,
+        crate::widgets::Installed {
+            manifest: source.inspect().unwrap(),
+            source,
+            enabled: true,
+            position: WidgetPosition { column: 5, row: 3 },
+            revision: "12345678".into(),
+        },
+    );
+    state.focus = Target::WidgetCell(23);
+    state.activate();
+    assert_eq!(state.focus, Target::ConfigureWidget(HomeWidget::Lua(0)));
+    state.activate();
+    assert_eq!(state.subpage, Some(Subpage::Lua(0)));
+    assert_eq!(state.focus, Target::LuaSize(0));
+    scene(&state).require_control(&state.focus);
+    assert_eq!(state.activate(), vec![Effect::Save]);
+    let w = &state.preferences.lua_widgets[&0];
+    assert_eq!(w.source.size, Some([2, 1]));
+    assert_eq!(w.source.inspect().unwrap(), w.manifest);
+    assert!(w.enabled && w.position.column < 5);
+    let cell = w.position.cell();
+    state.navigate(Direction::Down);
+    assert_eq!(state.focus, Target::LuaField(0, 0));
+    state.navigate(Direction::Down);
+    assert_eq!(state.activate(), vec![Effect::Save]);
+    assert_eq!(state.preferences.lua_widgets[&0].values()["rain"], false);
+    state.navigate(Direction::Down);
+    state.activate();
+    state.text("Prague");
+    state.finish_text_input();
+    assert_eq!(
+        state.preferences.lua_widgets[&0].values()["label"],
+        "Prague"
+    );
+    state.back();
+    assert_eq!(state.focus, Target::WidgetCell(cell));
 }
 
 #[test]
@@ -1236,6 +1275,9 @@ fn home_keeps_pinned_order_without_extra_labels_even_while_reordering() {
     );
     assert_eq!(state.focus, Target::App("amazon".into()));
     state.hold();
+    assert!(matches!(state.overlay, Some(Overlay::Options { .. })));
+    state.focus = Target::MoveApp;
+    state.activate();
     let rendered = scene(&state);
     for label in ["apps", "moveApps"] {
         assert!(!rendered.draw.iter().any(|draw| matches!(draw,
@@ -1913,10 +1955,13 @@ fn settings_move_action_reorders_only_saved_favorites() {
     let filler = state.dock_apps()[2].id.clone();
     state.focus = Target::App(filler.clone());
     state.hold();
+    assert!(matches!(state.overlay, Some(Overlay::Options { .. })));
+    assert!(!state.has_control(&Target::MoveApp));
     assert!(
         state.moving.is_none(),
         "backfilled cards cannot enter reorder mode"
     );
+    state.back();
     manage_apps(&mut state);
     state.focus = Target::App(filler);
     state.options();

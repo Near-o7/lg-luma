@@ -1,21 +1,33 @@
 local function row(items) return {"row", items} end
+local function normalize(line)
+    local kind = line[1]
+    if type(kind) == "table" then return {"column", line} end
+    if (line[3] and kind ~= "sparkline" and kind ~= "progress" and kind ~= "bars" and kind ~= "item")
+        or kind == "icon" or kind == "weather" or kind == "spacer"
+        or kind == "badge" or kind == "image" then return row {line} end
+    return line
+end
 local function column(rows)
-    local result = {}
+    local result = {state=rows.state}
     for i, line in ipairs(rows) do
         if i > 6 then error("Too many rows") end
-        if line[3] or line[1] == "icon" or line[1] == "weather" or line[1] == "spacer" then
-            line = row {line}
-        end
-        result[i] = line
+        result[i] = normalize(line)
     end
     return result
 end
 return {
     card = column, column = column, row = row,
+    item = function(label, options) return {"item", tostring(label), options} end,
+    grid = function(items) return {"grid", column(items), columns=items.columns, gap=items.gap} end,
+    stack = function(items) return {"stack", column(items)} end,
+    divider = function(options) return {"divider", options or {}} end,
+    badge = function(value, options) return {"badge", tostring(value), options} end,
+    image = function(name, options) return {"image", name, options} end,
+    lineChart = function(values, options) return {"sparkline", values, options} end,
     spacer = function(width) return {"spacer", width} end,
     icon = function(name, options) return {"icon", name, options} end,
     weatherIcon = function(name, options) return {"weather", name, options} end,
-    sparkline = function(values) return {"sparkline", values} end,
+    sparkline = function(values, options) return {"sparkline", values, options} end,
     text = function(value, options)
         local kind = options and options.style or "text"
         if options and (next(options) ~= "style" or next(options, "style")) then
@@ -23,7 +35,7 @@ return {
         end
         return {kind, tostring(value)}
     end,
-    number = function(value) return {"headline", tostring(value)} end,
-    progress = function(value) return {"progress", value} end,
-    bars = function(values) return {"bars", values} end
+    number = function(value, options) return {"headline", tostring(value), options} end,
+    progress = function(value, options) return {"progress", value, options} end,
+    bars = function(values, options) return {"bars", values, options} end
 }

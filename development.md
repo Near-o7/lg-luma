@@ -104,8 +104,9 @@ including `armv7-unknown-linux-gnueabi` for TV builds. No browser installation i
 | `pnpm assets:fonts`       | Restore checksum-pinned Noto font source if needed         |
 | `pnpm sdk`                | Download/relocate a pinned host webOS SDK                  |
 | `pnpm runtime`            | Prepare checksum-pinned SDL-webOS                          |
-| `pnpm build`              | Release ARM cross-build using `WEBOS_NDK`                  |
+| `pnpm build`              | Release ARM cross-build using the webOS SDK                |
 | `pnpm run package`        | Assets, cross-build, IPK verification and Homebrew feed    |
+| `pnpm package:switcher`   | Alias for `pnpm run package`                               |
 | `pnpm deploy --device tv` | Build/install/launch through an ares device profile        |
 | `pnpm check`              | Oxlint and workspace Clippy, without executing tests       |
 | `pnpm format:check`       | Rust and tooling/document formatting checks                |
@@ -115,6 +116,11 @@ including `armv7-unknown-linux-gnueabi` for TV builds. No browser installation i
 | `pnpm changeset`          | Add a release note and requested version bump to a PR      |
 | `pnpm version:check`      | Check synchronized app release versions                    |
 
+For TV builds, run `pnpm sdk` once per checkout. `nix develop` exports `WEBOS_NDK` when it
+finds the local compiler. The build also checks `.build/toolchain/arm-webos-linux-gnueabi_sdk-buildroot`
+itself, so installing the SDK does not require restarting the shell. An explicit `WEBOS_NDK`
+takes precedence in both cases.
+
 The TV target is ARMv7 **soft-float calling convention**, `gnueabi`, not `gnueabihf`. Codegen
 uses the NDK's Cortex-A9/VFP baseline with NEON disabled for Rust code. Hardware floating point
 is enabled without changing the calling convention; the pinned compiler emits unstable-feature
@@ -123,7 +129,9 @@ older libc by reading real kernel auxiliary values, used by Rust startup and TLS
 
 The NDK's SDL is a link-time stub with Wayland disabled. `tools/webos-runtime.mjs` instead pins
 SDL-webOS `release-2.30.12-webos.5`, standard SDL ABI, with archive/library SHA-256 verification.
-It is linked and packaged with runtime name `libSDL2-2.0.so.0`, loaded from `$ORIGIN/lib`.
+The linker uses that release. `pnpm build` also cross-compiles the overlay-capable
+SDL-webOS revision pinned in `tools/switcher-sdl.sh` with CMake and gawk. The package
+loads this ABI-compatible `libSDL2-2.0.so.0` from `$ORIGIN/lib`.
 Desktop pkg-config paths are isolated from the ARM build. `WEBOS_NATIVE_LIBS` can point to
 explicitly selected ARM webOS shared libraries; SDL overrides must have a real webOS/Wayland
 backend. Avoid copying the whole SDK library directory or the TV's graphics drivers/libc.
@@ -147,7 +155,7 @@ legacy `kern` tables and glyph outlines remain available, including variable-fon
 The renderer does not use glyph names or the optional OpenType/Apple shaping tables.
 
 Compare sizes using the same pinned toolchain, target, features and build environment on
-both revisions. For TV measurements, run `pnpm build` with `WEBOS_NDK` set, then measure
+both revisions. For TV measurements, run `pnpm build`, then measure
 `target/armv7-unknown-linux-gnueabi/release/luma` and its siblings `luma-helper` and `luma-early` in bytes.
 For a speed comparison on TV, rebuild with `CARGO_PROFILE_RELEASE_OPT_LEVEL=3 pnpm build`
 and compare frame pacing, first use of new glyphs and companion preview latency.
@@ -214,7 +222,7 @@ opened automatically. Input is ignored while Luma is unfocused or hidden; discon
 cancels pending holds. USB/Bluetooth availability depends on the TV firmware and SDL
 backend; verify both on hardware before claiming support for a specific TV.
 
-General orders Clock, Language, UI sounds, App drawer, Recent apps and Reduced motion.
+General orders Clock, Language, UI sounds, App drawer and Reduced motion.
 App drawer uses distinct layout and text-field icons for Style and App names. System's
 Attributions action uses a copyright icon without a trailing chevron.
 
@@ -238,22 +246,73 @@ change card sizes or hit regions. The preference is stored as `show_drawer_app_n
 
 See [Widget SDK v1](WIDGETS.md) for the contract and examples. `widget-runtime` embeds
 vendored Lua 5.4 through mlua. It owns the restricted environment, feed policy and row
-validation. `src/widgets.rs` persists up to four slots in preferences, checks edit revisions
-and dispatches visible Home work off SDL. `src/view/widget_layout.rs` consumes only
+validation. `src/widgets.rs` budgets 1 MiB of compact JSON for installed widgets in preferences,
+checks edit revisions and schedules up to four concurrent Home refreshes off SDL.
+`src/view/widget_layout.rs` consumes only
 validated rows. Greeting, Weather (including style previews), Stocks and Crypto use
 the same sandbox and layout primitives as installed scripts. `assets/widgets/markets.lua`
 is shared between both quote types. `src/widgets/providers.rs` captures provider state,
 formats localized data and caches results by input. A separate bounded queue for bundled
 scripts keeps custom HTTP latency out of built-in rendering. The launcher owns placement,
 weather setup focus and actions. An enabled imported widget subscribes to its source provider
-even if the original card is hidden. A URL-backed widget never activates that provider.
+even if the original card is hidden. A primary URL replaces the provider. Up to three
+supplementary GETs preserve the provider. Named feeds and images can override the
+widget interval; provider-only changes reuse cached responses. `src/widgets/scheduler.rs`
+tracks monotonic deadlines and per-source last successful timestamps. Workers started
+in one tick share identical unauthenticated requests by exact URL, LAN grant and media
+kind. Authenticated requests, actions and later batches are never coalesced.
+`src/widgets/requests.rs` reads optional private, exact-URL bearer grants for named
+HTTPS feeds only. The [owner setup](WIDGETS.md#authenticated-feeds) is deliberately
+outside the paired HTTP UI. A Weather mirror uses the selected instance's coordinates,
+the host's fixed query and the same bounded forecast parser. Apps/Inputs snapshots
+are separately opt-in and exclude hidden apps, placeholders, storage and artwork.
+
+The paired editor can open bundled source as a draft and save it as a separate widget.
 The paired editor exports only Lua source, using a revision for installed scripts and
 a widget ID for built-ins. Imports stay in the browser until preview or save.
 `/api/lua` uses the existing paired-device authorization and write header. Authoring is
 companion-only; the TV can move, hide and restore installed widgets. Preview uses sample
 JSON or an existing provider snapshot and the companion renders the rows approximately.
 Scripted and capture runs disable custom
-feed requests. Run `cargo test -p luma-widget-runtime` for the offline SDK fixtures.
+feed and endpoint requests and do not load or write saved script state. Run
+`cargo test -p luma-widget-runtime` for the offline SDK fixtures.
+
+`ui.item` is a top-level row, not an event handler. `src/state/lua_items.rs` tracks
+focus by installation, stable ID, row geometry and rendered binding. Only an explicit
+activation of a current, fresh row can resolve an owner binding. Apps must still be
+visible in inventory. Endpoint requests run once on a worker; success invalidates
+feed deadlines, failure leaves the last reading visible. No action response goes
+to Lua. Private `preferences.widget-<slot>.json` files hold up to 4 KiB of validated
+`ctx.state` per installation revision. Replacement, deletion or reset revokes old
+writers; hiding keeps the file. Preview and export exclude saved state. Reset is a
+revision-checked authoring command on `/api/lua`, not a new global TV setting.
+
+`widget-runtime/src/config.rs` validates size lists and typed settings. The TV
+edits the persisted manifest's values and selected footprint without evaluating
+Lua on SDL. The paired editor inspects source on its HTTP worker. Widget revisions
+invalidate stale edits and renders. The native weather worker requests bounded
+forecast intervals only for active subscribers to that location. Extended fields
+stay in memory while the regular Celsius reading retains its existing disk cache.
+The widget worker decodes owner-configured images and shares thumbnails with
+the renderer for upload. `widget-runtime/build.rs` derives allowed icon names
+from the SVG source directory.
+
+For manual hardware verification, use a test installation and synthetic data:
+
+- With inventory consent off, verify Apps/Inputs samples in Preview. After opting
+  in, compare visible entries with the launcher, then hide an app and an input
+  and verify they disappear on refresh. Check unplugged HDMI and attached USB.
+- With **media.lua**, browse details by D-pad and pointer. Back must restore the
+  displayed row. Bind a harmless installed app and confirm that browsing does
+  not launch it. Hide the app and confirm that activation no longer launches it.
+- With **lights.lua**, use a disposable bridge that logs dummy actions. Verify
+  one request per OK, no repeats on hold, a refresh on success, and preserved
+  readings with an error on failure. Test an old timestamp and a disconnected
+  bridge. Neither stale state should be actionable.
+
+These widgets reuse launcher inventory, not new TV services. Tuner access,
+programme guides and firmware-specific deep links need separate device support,
+maintainer ownership and hardware verification.
 
 ### Market price widgets
 
@@ -320,11 +379,8 @@ Weather's widget popup also exposes Size with the current dimensions. Resizing k
 the popup attached to the saved anchor, including when shrinking from a non-anchor
 cell or relocating an expanded widget at a grid edge. Greeting has no size action.
 
-`recent_apps_behavior` persists `long_press` (default), `short_press`, or `off`.
-Short press applies on Home only so Back still navigates settings. Timer-based holds,
-delayed releases, and native webOS Exit notifications use the same preference-aware routing.
-An overlay dismissal consumes the entire press and never reopens Recent apps on release.
-General → Recent apps opens a nested picker; browsing or cancelling does not change the setting.
+Older preference files may contain `recent_apps_behavior`. Luma ignores this field
+and omits it on save. The mapper owns the switcher shortcut.
 
 ### Startup profiling
 
@@ -454,17 +510,17 @@ Names personalize every time-of-day greeting and remain saved when the widget is
 All three weather styles reflow inside the same fixed footprint. `pnpm screenshots --widgets`
 captures the default arrangement, an alternate arrangement, the grid manager, actions and Add catalog.
 
-| Input                         | Action                                                                       |
-| ----------------------------- | ---------------------------------------------------------------------------- |
-| Arrows                        | Move focus. Down from favorites opens the drawer, Up reaches corner controls |
-| OK / Enter                    | Activate on release                                                          |
-| Hold OK for 600 ms            | Reorder Home favorite or open app options                                    |
-| OK or Back in move mode       | Finish reordering without launching                                          |
-| Escape / Back / Backspace     | Parent navigation, overlay dismissal or Recent apps from Home                |
-| Hold Back / Escape for 600 ms | Open Recent apps while Luma is focused                                       |
-| Menu / M / right-click        | App or background options side popup                                         |
-| Pointer / wheel               | Hover, click, hold and scrolling                                             |
-| F5                            | Refresh inventory                                                            |
+| Input                     | Action                                                                       |
+| ------------------------- | ---------------------------------------------------------------------------- |
+| Arrows                    | Move focus. Down from favorites opens the drawer, Up reaches corner controls |
+| OK / Enter                | Activate on release                                                          |
+| Hold OK for 600 ms        | Open app options, including Move for saved favorites                         |
+| OK or Back in move mode   | Finish reordering without launching                                          |
+| Escape / Back / Backspace | Parent navigation or overlay dismissal                                       |
+| F8 (desktop)              | Preview the app switcher                                                     |
+| Menu / M / right-click    | App or background options side popup                                         |
+| Pointer / wheel           | Hover, click, hold and scrolling                                             |
+| F5                        | Refresh inventory                                                            |
 
 Backspace deletes while editing. Native Back uses SDL's webOS-specific keycode. Back dismisses
 the keyboard first; Weather Location then returns to its parent Location row, HDMI choices to
@@ -476,7 +532,8 @@ worker without changing preferences. An active icon read finishes before disk en
 removed, so it cannot restore stale artwork after the reset.
 Home, the app drawer, Inputs and Recent apps launch directly on OK/click. **Settings → Apps** uses
 a three-column artwork gallery like Backgrounds, including hidden apps, and opens the action popup with **Open**, favorite, hide/show and
-**Delete app** actions. Hold OK on Home still reorders favorites.
+**Delete app** actions. On Home, hold OK on a favorite to open its options. Select **Move**
+and press Left or Right to reorder it, then press OK or Back to finish.
 Background cards open the same side popup with **Use background** first and **Delete background**
 only for inactive backgrounds. Deletion requires confirmation with **Cancel** focused by default.
 Uploaded images are deleted on the wallpaper worker; bundled assets remain in the package, with
@@ -525,7 +582,7 @@ App cards on Home, in the drawer, and in Settings → Apps are artwork-only, wit
 or App names setting. Legacy `show_names`, `show_home_names`, and `show_app_names` preferences
 are ignored and are not written back. App titles remain available in the management popup.
 **Settings → Widgets** opens the placement manager. Select Weather and choose Configure for its
-settings; **Shortcuts** has a pill at the top left. **Settings → Inputs** is directly below Apps
+settings. **Settings → Inputs** is directly below Apps
 in the sidebar. Weather location and temperature choices return to Weather; Back from a widget
 returns to its grid cell. Input visibility/naming choices return to the Inputs list, then its sidebar entry.
 Existing greeting, weather, shortcut and input preferences are unchanged. Scrollable Settings lists
@@ -753,40 +810,21 @@ System text events update app/location queries; Done/Back stops editing and rest
 
 ### Recent apps
 
-Hold Back (Escape on desktop) for 600 ms from any page to open Recent apps.
-Short Back navigates on release and does nothing on Home; it never opens Recent apps.
-Back in an overlay, the system keyboard or move mode keeps its immediate dismissal behavior;
-Backspace keeps its editing/navigation role.
-Losing window focus cancels an unfinished hold. This is an app-local shortcut while Luma is focused.
-SDL-webOS Back (scancode 482) and long-Back Exit (505) are normalized before rust-sdl2 decodes the
-event, since the native keymap can leave their keycodes unset and the Rust scancode enum does not
-include them. Both Back and Exit access policies are claimed before video initialization. The
-native Exit signal opens the switcher without waiting for another timer; repeat/dismissal events
-are consumed until release, so the same press cannot dismiss an overlay and then reopen it from Home.
-
-The switcher uses an overlapping landscape-card stack on a dimmed wallpaper, a short, reversible
-crossfade to and from the actual parent interface, and a non-bouncy, interruptible depth transition.
-The front card is largest; neighboring cards recede in scale and brightness. Cards are painted and
-hit-tested back-to-front, so only exposed portions of rear cards can be selected with the pointer.
-Reopening during dismissal reverses from the current opacity and keeps the visible cards.
-Dismissal restores parent input immediately while the outgoing cards finish fading. The transition
-does not move card hit targets; pointer interruption pauses only carousel movement, not the fade.
-Reduced motion makes the crossfade, navigation and close transitions immediate.
-Pointer hover/down preserves the current card positions and interrupts remote carousel movement.
-The backdrop uses 86% opacity so more of the wallpaper shows through. There are no app captions, action buttons,
-empty-state subtitle, heading, separate dismiss button, card count, footer instructions or Home
-header shortcut. Up immediately lifts the focused card off the top of the screen; after a successful
-close, the remaining cards slide into the gap and the next card comes forward. A failed close
-returns the card to the stack. Exiting cards have no hit target, and closing the final card finishes
-its exit before showing the empty state. Held-Up repeats are ignored to prevent
-unintentionally closing more apps as the next card becomes focused. Back dismisses the switcher; Quit app remains an
-explicit Settings → System action.
+Configure **Remote → Open App Switcher with** on the TV or paired device.
+Fresh mapper installations default to a long Back press. Existing mappings remain intact.
+Single Back navigates or dismisses the active overlay. The launcher has no local hold timer.
+See the [single-IPK overlay](docs/integrated-switcher.md) for launch parameters and TV checks.
+The first
+card opens Luma. Left reaches Settings, Network and Inputs. Down cycles tvOS, Wings
+and Cover Flow. Pointer hit testing starts at the front card and accounts for perspective.
+Up removes a recent app after confirmation from webOS. Held-Up repeats are ignored.
 
 | Input                 | Action                                      |
 | --------------------- | ------------------------------------------- |
 | Left / Right or wheel | Browse recent cards                         |
 | OK on a card          | Launch the app                              |
-| Up from a card        | Close that card immediately                 |
+| Up from a recent card | Remove that app from history                |
+| Up from Luma          | Open the input picker                       |
 | Pointer               | Select a card                               |
 | Back                  | Return to the exact previous page and focus |
 
@@ -800,10 +838,9 @@ The platform worker uses the stock-Home operations captured on webOS 26:
 
 Service-name capitalization is significant. These fixed calls go through the native process's
 authenticated Homebrew Channel `exec` connection, using bounded root `luna-send` commands and no
-application impersonation. Mutations are sent once, checked for `returnValue: true`, then history
-is refreshed. They are not automatically retried after an ambiguous timeout. One request is active
-per overlay; generation IDs discard late replies after dismissal or reopening. Read/action errors
-stay in the overlay with a read-only Retry action and diagnostic details in stderr.
+application impersonation. Mutations are sent once and checked for `returnValue: true`.
+Each opening owns its worker response channels so late replies cannot update a later session.
+Reopen the switcher to refresh history after a read failure.
 
 History order is preserved, including input entries, with Luma/Home identities and duplicates
 excluded. The native integration still needs manual verification in both normal-tile and
@@ -816,15 +853,8 @@ Installed icons keep the existing artwork worker and bounded caches. No TV image
 are bundled or saved into preferences. System and OTNCABI installation roots are supported by the
 bounded reader.
 
-Desktop preview uses in-memory sample history and simulated mutations, with no TV calls:
-
-```sh
-pnpm dev --script recents,await-recents
-```
-
-`hold-back` is also a scripted opening action. Desktop smoke scenarios render normal, close-one,
-empty, launch, pointer and Home Back flows; unit tests cover hold timing, cancelled
-presses, stale responses, failures, navigation, reduced motion, reversible crossfades and consistent card artwork.
+Desktop preview uses sample history and simulated actions. Use `LUMA_SWITCHER=1 pnpm dev`
+to open the dock. The desktop smoke test captures the dock with `PROBE_SCREENSHOT`.
 
 ## Custom wallpaper uploads
 
@@ -848,7 +878,7 @@ IDs are preserved, and missing uploads render Midnight without overwriting the s
 Asset generation clears old generated wallpapers and thumbnails, and packaging rejects other bundled
 wallpaper IDs even when called directly with an older cache. Rotation waits while only one background is available.
 
-The gallery holds up to 20 uploaded images under `wallpapers/custom-<random-id>/` beside the
+The gallery holds up to 30 uploaded images under `wallpapers/custom-<random-id>/` beside the
 selected preferences file. The phone page shows this resolved absolute directory path. Names are
 trimmed, control-free and limited to 40 characters; they
 never become file paths. Files and metadata are committed in a new directory by atomic rename,
@@ -867,10 +897,12 @@ alongside the shaded image. Discovery checks for originals on the worker, not th
 Older uploads keep their full-resolution shaded image when Off if no unshaded original exists.
 The setting does not affect gallery thumbnails or LG's static launch splash.
 
-The fixed **Rotation** button toggles cycling On/Off,
-defaulting to Off, without opening a subpage. All available images participate in gallery order;
-deleted and pending-deletion entries are excluded. The fixed 15-minute interval uses a persisted
-Unix timestamp; manual selection or enabling cycling restarts it, and a clock behind the last
+The fixed **Rotation** button and paired-device picker offer Off (default), 1, 5, 15 or 30 minutes,
+and 1, 3, 6 or 24 hours. Existing enabled installations default to 15 minutes. Older paired pages
+can still toggle `wallpaper_cycle` without changing `wallpaper_interval_minutes`.
+All available images participate in gallery order; deleted and pending-deletion entries are excluded.
+The timer uses a persisted Unix timestamp; manual selection, enabling cycling or changing the
+interval restarts it, and a clock behind the last
 change waits. On process start, rotation advances once after the gallery catalog loads, or after
 three seconds if the catalog is delayed. Changes wait until Luma is focused, visible, idle, and outside overlays. Automatic
 changes use a 1.6-second fade (instant with reduced motion) and save without affecting the static splash.
@@ -904,7 +936,7 @@ checks do not establish webOS jail networking permissions or TV/browser behavior
 
 ## Shortcut editing on a phone or computer
 
-**Settings → Widgets → Shortcuts → Configure** opens the same QR modal as the wallpaper
+**Edit on phone or computer** inside **Invoke Endpoint** opens the same QR modal as the wallpaper
 upload, served by its own worker (`src/tile-editor.rs`). Both share `src/companion.rs`: interface
 choice, token, QR code, request parsing, Host/Origin checks and security headers are identical,
 including the ten-minute lifetime and invalidation on close, focus loss, hiding or exit. A page load
@@ -918,8 +950,8 @@ the preference validation rules (`clean_input_name`, `valid_tile_url`, `TILE_ICO
 `new_tile_id`).
 Creation and editing are available on this page, in the paired Widgets editor and
 on the TV through **Add widget → Invoke Endpoint** or a placed widget's **Configure** action.
-The TV lists saved shortcuts as selectable description rows matching HDMI settings. Pressing one
-opens a popup with **Test shortcut** and **Remove shortcut**; Back returns to the same row.
+The TV's **Configure** screen for an existing endpoint includes a popup with
+**Test shortcut** and **Remove shortcut**. Back returns to the same row.
 Each shortcut has a native 1×1 Home widget. Its stable slot references the shortcut ID,
 so changing its title or URL preserves placement. Focus never sends a request. OK on a
 focused shortcut dispatches the webhook off the SDL thread. Lua cannot run or export it.
@@ -1201,11 +1233,10 @@ window's sample count and reports differing pixels in the diagnostics (`damage_v
 full frames as baseline). `--profile-frames` diagnostics include `redrawn_fraction_mean` and a
 per-frame `timeline` of interval, compose, render and swap time and redrawn share.
 
-Full-screen translucent fills drawn straight over the wallpaper (the Recents backdrop and
-gradient) each map a pixel p to p * (1 - a) + c * a, so together they are p * m + k. The renderer
+Full-screen translucent fills drawn straight over the wallpaper
+each map a pixel p to p * (1 - a) + c * a, so together they are p * m + k. The renderer
 draws the wallpaper once with m and k per vertex (16 strips keep gradients' colour-alpha products
-exact) instead of one full-screen pass per fill. During the Recents crossfade these fills sit
-beneath the outgoing interface rather than over it, so they fold in while both fade.
+exact) instead of one full-screen pass per fill.
 
 ### Demand-driven page preparation
 
@@ -1287,6 +1318,11 @@ Home Chooser uses this distinction for its empty-screen policy. Back must not ex
 app-named LS2 connection. Disabling SDL automatic lifecycle registration does not release that
 bus name, so Luma must not open a second connection claiming it. SDL automatic lifecycle
 registration is disabled before video initialization to avoid competing subscriptions.
+For normal launches, submit registration as soon as SDL's event queue is ready, before assets,
+widgets and graphics initialization. On webOS 6–9, Home Chooser 0.3.0's
+[home gate](https://github.com/webosbrew/home-chooser/blob/v0.3.0/docs/home-gate.md) falls back
+to LG Home if the launch fails or takes over three seconds. Test Back from the last app both
+with Luma still running and after webOS has reclaimed it, separately from pressing Home.
 On `relaunch`, Luma returns to its Home scene, restores/shows/raises the existing window and
 refreshes inventory; on `close` it exits. Submission is nonblocking, and a submission failure is
 logged rather than aborting before the first frame. Every reply is logged with
@@ -1393,9 +1429,10 @@ after 6 s, because SAM can accept the first launch right after the old process s
 starting anything; otherwise the mount is removed again. A mount whose source is Luma's executable
 counts as its own also after a package update (`//deleted`) and is replaced; any other mount over
 LG's executable is refused. `disable` unmounts (lazily while Home runs), stops Luma and reopens LG
-Home if Home was in front. While mounted, `/var/run/luma-home` names Luma, so a normal
-tile launch redirects to the Home instance: the tile's jail sees `/usr/bin` without the mount but
-shares `/var/run`, which is volatile like the mount itself. LG's file stays underneath, and a cold boot
+Home if Home was in front. While mounted, `/var/run/luma-home` names Luma, so tile and TV Input
+launches can redirect to the Home instance. If the jail cannot see a local marker, Luma asks
+Homebrew Channel to check the host's runtime marker and target, with an 800 ms timeout.
+Only LG's Home and Full Home IDs are accepted. LG's file stays underneath, and a cold boot
 without the hook gives LG's Home back. Verified on an LG 49UN7100
 (webOS 5): Home key to Luma in about 0.4 s instead of a restart of about 2 s.
 
@@ -1512,8 +1549,9 @@ Weather Location searches cities/postcodes only on explicit Search. Forecasts ru
 visible, the widget enabled and a city configured. ureq/rustls uses embedded certificate roots,
 an eight-second timeout, no redirects/proxy and 256 KiB reply limits. Search/forecast/cache writes
 have separate workers and generation IDs, avoiding stale responses overwriting current state.
-Fresh Celsius readings are reused for 15 minutes; valid saved data lasts up to six hours and
-failures with a usable saved reading retry after five minutes. Without a reading, retries happen
+Fresh Celsius readings are reused for 15 minutes. If a refresh fails, the weather widget shows a
+crossed-out Wi-Fi icon beside the saved reading and retries after five minutes. Saved readings
+expire after six hours. Without a reading, retries happen
 after 10, 20, 30, 60 and 120 seconds, then every five minutes while Home is visible. Success or
 a location change resets this bounded startup backoff. Unit changes convert unrounded cached Celsius immediately.
 Removing a city clears its cache. The `.weather.json` sidecar uses Unix-seconds timestamps.
@@ -1525,6 +1563,34 @@ Traditional Chinese, Ukrainian and Vietnamese, including locale formatting and w
 names and saved city names remain real data. No geolocation,
 runtime font/translation services or telemetry are used. Weather attribution: Open-Meteo,
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+## What’s New guides
+
+An existing preferences file without a `whats_new` field predates the first guide. A new
+installation starts at the current edition without a confirmation. The first visible TV
+launcher startup offers the current guide if its edition is newer; a hidden Home preload
+waits for foreground activation and a switcher-only launch never runs the guide. **Exit**
+on the first page or Back on any page opens a finish confirmation with **Cancel** focused.
+Cancel or another Back resumes the same page. **Finish** in the dialog or on the final page
+saves `whats_new.edition` and
+`whats_new.confirmed_version` (the running binary version) together for an unseen guide.
+**Settings → System → What’s new** replays the current guide even on a fresh installation.
+Finishing a replay returns to its System row. **Show What’s new updates**
+(`show_whats_new`, default on) controls only automatic startup, not software update checks.
+Paired devices can toggle it and read the same slides locally through `GET /api/whats-new`.
+A paired replay does not interrupt the TV or edit its local acknowledgement. The guide
+never uninstalls apps, starts the mapper or changes a shortcut.
+
+To publish a new guide, replace `SLIDES` and increment `EDITION` in `src/whats_new.rs`.
+Use bundled message keys, replace obsolete images in `assets/whats-new/` and run `pnpm assets`.
+Do not increment the edition for routine app releases. Preview an upgrade on desktop with an
+isolated existing preferences file (a missing file simulates a clean install):
+
+```sh
+preview=$(mktemp -d)
+printf '{}\n' > "$preview/preferences.json"
+pnpm dev --test-whats-new --preferences "$preview/preferences.json"
+```
 
 ## Update availability
 
@@ -1540,7 +1606,9 @@ use the same endpoint and worker as TV. The card shows the current version and o
 **No newer version found** after a successful check, never while unchecked or offline.
 A newer version shows an **Update available** notice and a **Settings → System** card with both
 versions. Its **Install {version}** button explicitly starts installation on interactive TV runs.
-Only the inner action button is focusable/clickable; the surrounding card displays status.
+The bell beside Check or Install toggles **Notifications** (`update_notifications`,
+default on). The paired System page has the same switch. Muting hides the availability notice
+while checks, the status card, installation feedback and the separate What’s new setting stay active.
 The read-only checker never downloads an IPK. A separate installer worker rechecks release metadata,
 requires the exact offered version, and accepts only this project's ARM release assets with a bounded
 size and SHA-256. It downloads into a private random directory and verifies both before handing off
@@ -1784,19 +1852,30 @@ or when web access or whole-TV control is disabled. Desktop tests use mock socke
 self-signed TLS 1.2/1.3, the Allow prompt, legacy fallback and authorization refusal. Verify the
 real LG prompt and control in another app manually on the TV. Display capture is a separate
 privileged helper operation, not an SSAP request, and cannot bypass protected video restrictions.
-Both control and pointer WebSocket upgrades explicitly send `Origin: http://localhost` for the
+Control WebSocket upgrades first send `Origin: http://localhost` for the
 native on-device client. The gateway source supplied from an LG C5 running webOS 26 explicitly
 allows HTTP(S) localhost origins but blocks `Origin: null` from local clients; an absent header
 also produced `1008: invalid origin` on that TV. This does not replace SSAP registration or the
 owner's Allow prompt. Compatibility with the source policy is not proof of successful TV pairing.
-Plain and TLS mock gateways require this header on both sockets.
+If the gateway closes with `1008: invalid origin` before any registration reply, retry with
+`Origin: file://`, then omit the header as a native WebSocket client, and finally send the literal
+`Origin: null` used by opaque-origin LG browser clients if the same rejection recurs. Each mode is
+tried once per loopback transport per connection attempt. Use the accepted mode for the pointer
+socket too. A prompt or denial stops fallback. Connection failures report each attempted origin
+with its result, including when a later upgrade fails.
+When testing a manually installed update with executable Home takeover,
+cold boot the TV so the bind mount picks up the new executable before checking the Allow prompt.
 The user-facing switches are **Remote Access** and **Full Control** on both native and companion
 settings. Preference/API keys remain `web_access` and `tv_remote`. When Full Control fails, the
 top-right information dialog shows a bounded diagnostic with connection/registration/pointer
 stages and attempted local endpoints, plus WebSocket close codes and reasons when provided by
 the TV. Saved client keys and terminal control codes are removed
-before diagnostics reach the page or logs. Diagnostics clear when disabled or connected, and
-only paired requests can fetch them.
+before diagnostics reach the page or logs. Connection errors clear when disabled or connected.
+The paired information dialog also shows the running binary's version and build revision,
+plus executable and preferences paths on a TV using standard storage. Full Control status polls
+refresh that identity with the error, so both describe the same responding process. Compare these
+after opening Home and TV Inputs to identify which process serves the page. Only paired requests
+can fetch these details.
 
 The mobile guide uses local storage for dismissal only. The manifest starts at `/`, without
 the pairing fragment or credentials. The 180, 192 and 512 px PNG icons for mobile launchers
@@ -1875,17 +1954,30 @@ one base64-encoded JSON request and refuses uninstall. The companion receives on
 current menu and sends commands for that menu revision. Desktop previews share an
 in-memory store and never run mapped actions.
 
-During source discovery, OK finishes capture and opens **Choose by name** with OK selected.
-Back still cancels. Selecting an app saves through the editor’s current gesture and app rule.
-Undo keeps the previous binding local. The helper checks the full mapping digest under
-the shortcut lock so Undo cannot restore a second shortcut after reassignment. Configurable actions retain separate save and test controls.
+On a fresh install the helper adds the default App Switcher binding and returns
+`firstSetup`. The editor queues discovery immediately. Existing configurations,
+migrations and restarts skip this step.
+
+The shared runtime listens for Bluetooth and infrared presses by default, including
+**Open Luma with**. Both receivers use the same mapping for a given key code. The
+runtime filters duplicate reports before discovery and app rules. If the infrared
+receiver is unavailable, Bluetooth keeps working.
+
+The helper returns the capture ID when the mapper is ready. Only then does Luma
+prompt for a press. The same worker collects the result using that ID. A press
+that finishes before the first poll goes straight to the editor.
+
+OK during discovery opens **Choose by name** with OK selected. Back cancels.
+A timeout, missing remote, busy receiver or unsupported key offers retry and manual selection.
+Selecting an app saves the current gesture or app rule. **Restore default action**
+removes the mapping. Configurable actions retain separate save and test controls.
 
 **Reset to defaults** in Remote → Settings requires a separate confirmation on either device.
 The paired command identifies only the current menu revision and reset row. Under the helper
 lock, Luma checks ownership and compares the current mapping digest, pointer and IR input
 settings with the confirmed snapshot. A mismatch refreshes the editor without replaying the
-reset. Reset clears mappings (including Open Luma with) and restores the two input defaults
-without removing the boot hook or overwriting the exported `mappings.json`.
+reset. Reset clears mappings (including both launcher and switcher shortcuts) and turns the
+pointer on. It preserves any receiver override, the boot hook and the exported `mappings.json`.
 
 The runtime identifies legacy startup scripts and Python mapper processes. The helper
 checks file ownership, validates any saved scripts and decides whether Luma can start.
@@ -1933,8 +2025,11 @@ The TV needs only Luma. The helper also accepts `shortcut-setting diagnose`, `pa
 `init.d` in `/var/lib/webosbrew/luma-shortcut/paused`. The `restore` command also handles
 a single runtime backup recorded by Luma.
 
-The TV and paired **Settings → Remote** panels show **Open Luma with** only while the
-built-in mapper is running. Both use the same button list and call
+The TV and paired **Settings → Remote** panels show **Open Luma with** and
+**Open App Switcher with** only while the built-in mapper is running. The switcher
+picker edits a `launch_app` action with `params: {"lumaSwitcher":true}`. The helper
+checks the previous binding and rejects occupied gestures before saving.
+For **Open Luma with**, both interfaces use the same button list and call
 `luma-helper shortcut-setting status|off|BUTTON` through Homebrew Channel. This setting
 belongs to the TV and stays out of preference imports. **Off** clears the shortcut, not
 the mapper’s `66-luma-shortcut` boot hook. Choose **Remote → Settings → Disable mapper** before
