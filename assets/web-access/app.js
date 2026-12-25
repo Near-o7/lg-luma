@@ -324,9 +324,12 @@ function showRemote() {
   );
   element('preview-toggle').title = strings.livePreview ?? strings.preview ?? '';
   for (const [id, label] of [
+    ['key-quick', state?.labels.quickSettings],
+    ['key-advanced', state?.labels.advancedSettings],
+    ['key-menu', strings.options],
+    ['key-switcher', state?.labels.appSwitcher],
     ['key-back', strings.back],
     ['key-home', strings.home],
-    ['key-menu', strings.options],
   ]) {
     element(id).setAttribute('aria-label', label ?? '');
     element(id).title = label ?? '';
@@ -344,8 +347,10 @@ function showRemote() {
   element('tv-remote-error').textContent = diagnostic ?? '';
   element('tv-remote-error').setAttribute('aria-label', state?.labels.tvRemote ?? '');
   // Launcher navigation must not depend on fetching video. The TV enforces foreground/privacy.
-  for (const button of element('remote').querySelectorAll('.dpad button, .remote-side button'))
-    button.disabled = !state;
+  for (const button of element('remote').querySelectorAll('[data-key]'))
+    button.disabled = ['switcher', 'quick', 'advanced'].includes(button.dataset.key)
+      ? !whole
+      : !state;
   for (const [key, label] of Object.entries({
     up: strings.up,
     down: strings.down,
@@ -1028,23 +1033,18 @@ function homeScreenGuide() {
 
 let shortcutAsked = false;
 
-function switcherSection() {
+function switcherSection(field, label) {
   const { labels, choices, system } = state;
-  const row = choiceControl(
-    labels.remoteSwitcher,
-    'switcher',
-    choices.switcher,
-    system.switcher,
-    (value) => {
-      select.disabled = true;
-      runAction(`switcher_${value}`).finally(() => {
-        select.disabled = false;
-      });
-    },
-  );
+  const status = system[`${field}_notice`];
+  const row = choiceControl(labels[label], field, choices.switcher, system[field], (value) => {
+    select.disabled = true;
+    runAction(`${field}_${value}`).finally(() => {
+      select.disabled = false;
+    });
+  });
   const select = row.querySelector('select');
-  select.disabled = system.button_mapper?.busy === true || system.switcher_notice === 'pleaseWait';
-  const notice = labels[system.switcher_notice];
+  select.disabled = system.button_mapper?.busy === true || status === 'pleaseWait';
+  const notice = labels[status];
   if (!notice) return group(null, row);
   const warning = create('p', 'hint', notice);
   warning.setAttribute('role', 'status');
@@ -1169,7 +1169,11 @@ function buttonMapperSection() {
   if (panel.hint) rows.push(create('p', 'hint', panel.hint));
   if (panel.root && panel.shortcut) {
     rows.push(shortcutSection());
-    if (state.choices?.switcher) rows.push(switcherSection());
+    if (state.choices?.switcher) {
+      rows.push(switcherSection('switcher', 'remoteSwitcher'));
+      rows.push(switcherSection('quick', 'remoteQuick'));
+      rows.push(switcherSection('advanced', 'remoteAdvanced'));
+    }
   }
   if (panel.message) {
     const status = create('p', 'hint', panel.message);
@@ -1363,6 +1367,15 @@ async function replayWhatsNew() {
     if (!dialog.open) return;
     if (!guide?.slides?.length) throw new Error(strings.offline);
     const { slides, version } = guide;
+    function replayNote() {
+      if (!guide.replayLines) return create('p', 'muted', guide.replayHint);
+      const note = create('p', 'muted');
+      guide.replayLines.forEach(({ before, label, after }, index) => {
+        if (index) note.append('\n');
+        note.append(before, create('strong', '', label), after);
+      });
+      return note;
+    }
     const actions = create('div', 'pairing-info-actions');
     const previous = create('button', 'pill-button', l.whatsNewPrevious);
     const next = create('button', 'pill-button strong');
@@ -1384,7 +1397,7 @@ async function replayWhatsNew() {
       if (page === 0) close.prepend(element('key-back').querySelector('svg').cloneNode(true));
       const parts = [create('h2', '', slide.title)];
       if (slide.body) parts.push(create('p', '', slide.body));
-      if (slide.note) parts.push(create('p', 'muted', slide.note));
+      if (slide.note) parts.push(last ? replayNote() : create('p', 'whats-new-path', slide.note));
       if (slide.credit) parts.push(create('p', 'whats-new-credit', slide.credit));
       if (slide.image) {
         const url = new URL(slide.image, location.href);
@@ -1427,7 +1440,7 @@ async function replayWhatsNew() {
     // an explicit Finish or loss of pairing still closes the dialog directly.
     const question = create('div', 'whats-new-slide');
     question.hidden = true;
-    const hint = create('p', 'muted', guide.replayHint);
+    const hint = replayNote();
     hint.id = 'whats-new-replay-hint';
     const choices = create('div', 'pairing-info-actions');
     const cancel = create('button', 'pill-button strong', l.cancel);
@@ -1555,12 +1568,17 @@ setInterval(() => {
         // A poll can finish after a mapper action or another settings request.
         if (mapperPending || state !== before) return;
         // Replacing a focused native picker closes its menu mid-selection.
-        if (['shortcut', 'switcher'].includes(document.activeElement?.name)) return;
+        if (['shortcut', 'switcher', 'quick', 'advanced'].includes(document.activeElement?.name))
+          return;
         const panel = state.system?.button_mapper;
         const shortcutChanged =
           panel?.root &&
           (state.system.shortcut !== result.system.shortcut ||
             state.system.switcher !== result.system.switcher ||
+            state.system.quick !== result.system.quick ||
+            state.system.quick_notice !== result.system.quick_notice ||
+            state.system.advanced !== result.system.advanced ||
+            state.system.advanced_notice !== result.system.advanced_notice ||
             state.system.switcher_notice !== result.system.switcher_notice);
         if (
           panel &&
@@ -2401,8 +2419,13 @@ function widgetName(entry) {
   const l = state.labels;
   const kind = widgetKind(entry.widget);
   const name =
-    { greeting: l.greeting, crypto: l.crypto, stocks: l.stocks, favorites: l.favorites }[kind] ??
-    l.weather;
+    {
+      favorites: l.favorites,
+      greeting: l.greeting,
+      weather_forecast: l.weatherForecast,
+      crypto: l.crypto,
+      stocks: l.stocks,
+    }[kind] ?? l.weather;
   // The next available widget (e.g. Weather 2 in the Add picker) does not count yet.
   const more = state.widgets.some(
     (other) =>
@@ -2607,6 +2630,18 @@ function luaPreview(result) {
     if (color?.startsWith('#')) element.style.color = color;
     else if (color) element.className += ` lua-${color}`;
   };
+  const weather = {
+    sun: '☀️',
+    moon: '🌙',
+    'partly-cloudy': '⛅',
+    'partly-cloudy-night': '☁️',
+    cloud: '☁️',
+    rain: '🌧️',
+    drizzle: '🌦️',
+    snow: '🌨️',
+    storm: '⛈️',
+    fog: '🌫️',
+  };
   const card = create('div', 'lua-preview');
   const { name, width, height } = result.manifest;
   card.append(create('small', 'hint', `${name} · ${width} × ${height}`));
@@ -2637,10 +2672,39 @@ function luaPreview(result) {
       if (action) line.append(create('code', 'lua-item-badge', action));
       parent.append(line);
     } else if (row.row) {
-      const line = create('div', 'lua-line');
+      const line = create('div', row.row.equal ? 'lua-columns' : 'lua-line');
+      const { left, right, gap } = row.row;
+      if (left) line.style.paddingInlineStart = `${left}px`;
+      if (right) line.style.paddingInlineEnd = `${right}px`;
+      if (gap != null) line.style.gap = `${gap}px`;
       for (const item of row.row.items) {
+        if (item.band) {
+          const band = create('span', item.band.highlight ? 'lua-band lua-highlight' : 'lua-band');
+          tint(band, item.color);
+          const { upper, lower, point } = item.band;
+          const top = create('span', 'lua-upper');
+          const bottom = create('span', 'lua-lower');
+          top.style.height = `${upper * 100}%`;
+          bottom.style.height = `${lower * 100}%`;
+          band.append(top, bottom);
+          if (point !== null) {
+            const dot = create('span', 'lua-dot');
+            dot.style.bottom = `${point * 100}%`;
+            band.append(dot);
+          }
+          line.append(band);
+          continue;
+        }
         const label = item.kind === 'spacer' ? '' : item.value;
-        const value = create('span', `lua-item-${item.kind}`, label);
+        const value = create(
+          'span',
+          `lua-item-${item.kind}`,
+          item.kind === 'weather' ? weather[label] : label,
+        );
+        if (item.kind === 'weather') {
+          value.setAttribute('role', 'img');
+          value.setAttribute('aria-label', label);
+        }
         tint(value, item.color);
         value.style.fontSize = `${Math.min(40, item.size)}px`;
         value.style.fontWeight = String(item.weight);
@@ -2788,7 +2852,7 @@ function luaEditor() {
   };
   if (!luaDraft) {
     const installed = state.widgets.filter((entry) => entry.lua);
-    const open = async (revision, code, copy = false) => {
+    const open = async (revision, code, copy = null) => {
       const examples = await call('api/lua', { action: 'examples' });
       const saved = revision ? await call('api/lua', { action: 'read', revision }) : null;
       const source = saved?.source ?? {
@@ -2798,7 +2862,8 @@ function luaEditor() {
         lan: false,
       };
       if (!state) return;
-      luaDraft = { revision, examples, source, sample: '', copy, manifest: saved?.manifest };
+      const sample = copy === 'weather_forecast' ? JSON.stringify(examples.timelineSample) : '';
+      luaDraft = { revision, examples, source, sample, copy, manifest: saved?.manifest };
       render();
     };
     for (const { lua } of installed) actions.append(button(lua.name, () => open(lua.revision)));
@@ -2813,7 +2878,8 @@ function luaEditor() {
           entry.present ||
           entry.weather ||
           entry.market ||
-          entry.widget === 'greeting'),
+          entry.widget === 'greeting' ||
+          entry.widget === 'weather_forecast'),
     );
     const addPicker = (entries, label, customize) => {
       if (!entries.length) return;
@@ -2829,7 +2895,7 @@ function luaEditor() {
         try {
           const target = entry.lua ? { revision: entry.lua.revision } : { widget: entry.widget };
           const { code } = await call('api/lua', { action: 'export', ...target });
-          if (customize) await open(null, code, true);
+          if (customize) await open(null, code, entry.widget);
           else downloadLua(widgetName(entry), code);
         } catch (error) {
           if (error instanceof PairingNeeded) startPairing(error.message);
@@ -3136,7 +3202,22 @@ function luaEditor() {
   return box;
 }
 
-// Below the grid: every crypto and stocks widget, and weather widgets after the first.
+// Below the grid: the forecast shares Weather's city, temperature unit and icons.
+function forecastSize() {
+  const entry = state.widgets.find((item) => item.widget === 'weather_forecast');
+  if (!entry) return [];
+  const label = `${state.labels.weatherForecast} · ${state.labels.widgetSize}`;
+  return [
+    choiceControl(
+      label,
+      'weather_forecast_small',
+      state.choices.weather_forecast_small,
+      entry.width === 2,
+      (small) => changeWidgets({ action: 'weather_forecast', small }),
+    ),
+  ];
+}
+
 function widgetCards() {
   return state.widgets
     .filter((entry) => (entry.weather && entry.number > 1) || entry.market)
@@ -3358,12 +3439,7 @@ function sections() {
   return {
     general: () => [
       group(l.clock, choiceRow('hour_24', l.clockFormat), choiceRow('show_seconds', l.timeFormat)),
-      group(
-        null,
-        choiceRow('language', l.language),
-        toggleRow('reduced_motion', l.reducedMotion),
-        toggleRow('ui_sounds', l.uiSounds),
-      ),
+      group(null, choiceRow('language', l.language), toggleRow('ui_sounds', l.uiSounds)),
       group(
         l.appDrawer,
         choiceRow('app_drawer_style', l.drawerStyle),
@@ -3371,6 +3447,12 @@ function sections() {
         toggleRow('show_drawer_app_names', l.showAppNames),
         toggleRow('smooth_drawer_fade', l.smoothDrawerFade),
       ),
+      group(
+        l.appSwitcher,
+        choiceRow('switcher_style', l.switcherAnimation),
+        toggleRow('switcher_clock', l.switcherClock),
+      ),
+      group(null, toggleRow('reduced_motion', l.reducedMotion)),
     ],
     controlCenter: controlCenterSection,
     apps: appsSection,
@@ -3394,6 +3476,7 @@ function sections() {
         choiceRow('temperature_unit', l.temperature),
         choiceRow('weather_style', l.weatherStyle),
         choiceRow('weather_small', l.widgetSize),
+        ...forecastSize(),
         toggleRow('weather_show_location', l.weatherShowLocation),
         toggleRow('weather_show_icon', l.weatherShowIcon),
         ...(state.settings.weather_show_icon
@@ -3529,6 +3612,8 @@ function changeMany(values) {
         'hour_24',
         'show_whats_new',
         'update_notifications',
+        'switcher_style',
+        'switcher_clock',
       ].includes(key);
       const route = explicit ? `api/settings?change=${key}` : 'api/settings';
       const result = await call(route, next);
